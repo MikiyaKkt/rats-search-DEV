@@ -288,6 +288,11 @@ P2PTransport::~P2PTransport()
     stop();
 }
 
+void P2PTransport::setProtocol(QString protocol)
+{
+    protocol_ = std::move(protocol);
+}
+
 bool P2PTransport::start()
 {
     if (d_->running) {
@@ -306,7 +311,7 @@ bool P2PTransport::start()
         // same string can complete a handshake or find each other. Bump it when a
         // wire change makes older peers actively misbehave (not merely miss a
         // feature) — patch releases must keep it identical.
-        config.protocol = "rats-search/4";
+        config.protocol = protocol_.toStdString();
         config.data_dir = d_->dataDirectory.toStdString();
         config.security = librats::NodeConfig::Security::Noise;
 
@@ -429,6 +434,12 @@ bool P2PTransport::start()
         }
 #endif
 
+        // Reconnection can deliver a peer's first handshake during node startup.
+        d_->registeredDispatchers.clear();
+        for (auto it = d_->messageHandlers.cbegin(); it != d_->messageHandlers.cend(); ++it) {
+            d_->registerDispatcher(it.key());
+        }
+
         // --- Bring the node (and all subsystems) up -----------------------
         if (!d_->node->start()) {
             qWarning() << "Failed to start librats node";
@@ -448,12 +459,6 @@ bool P2PTransport::start()
         }
 
         d_->bitTorrentEnabled = (d_->bittorrent != nullptr);
-
-        // Post-start wiring: (re)register dispatchers for handlers that callers
-        // registered before the node was up.
-        for (auto it = d_->messageHandlers.begin(); it != d_->messageHandlers.end(); ++it) {
-            d_->registerDispatcher(it.key());
-        }
 
         if (d_->dht && d_->dht->is_running()) {
             qInfo() << "DHT discovery started on port" << d_->dhtPort;
@@ -563,6 +568,16 @@ int P2PTransport::carriedCircuitCount() const
 int P2PTransport::peerCount() const
 {
     return d_->peerCount();
+}
+
+QStringList P2PTransport::connectedPeerIds() const
+{
+    QStringList ids;
+    if (d_->node) {
+        for (const auto& peer : d_->node->peers())
+            ids.append(QString::fromStdString(peer.id.to_hex()));
+    }
+    return ids;
 }
 
 QString P2PTransport::ourPeerId() const

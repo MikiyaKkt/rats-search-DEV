@@ -4,6 +4,7 @@
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <functional>
 #include <memory>
 
@@ -45,6 +46,7 @@ public:
     void stop();
     bool isRunning() const;
 
+    void setProtocol(QString protocol);
     void setPortMappingEnabled(bool enabled);
     void setHolePunchEnabled(bool enabled);
     // Reach peers through a third node when no punch can land, and (separately)
@@ -55,6 +57,7 @@ public:
 
     // Peers (generic — identity and count only, no application stats)
     int peerCount() const;
+    QStringList connectedPeerIds() const;
     QString ourPeerId() const;
     // Peers we reach through a relay, and circuits we carry for others. Both 0
     // when relaying is off or the node is down.
@@ -132,6 +135,7 @@ private:
     // Preferences only; both subsystems are attached before start(), so a change
     // takes effect on the next (re)start.
     bool portMappingEnabled_ = true;
+    QString protocol_ = QStringLiteral("rats-search/4");
     bool holePunchEnabled_ = true;
     bool relayEnabled_ = true;
     bool relayServeEnabled_ = false;

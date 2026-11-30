@@ -3,12 +3,19 @@
 #include "data/database.h"
 #include "data/query.h"
 #include "data/row_id.h"
+#include "common/infohash.h"
 
 #include <QDateTime>
+#include <QCoreApplication>
+#include <QDeadlineTimer>
+#include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMutexLocker>
-#include <QRegularExpression>
+#include <QThread>
+#include <QUuid>
+#include <algorithm>
+#include <limits>
 
 namespace rats::data {
 
@@ -22,6 +29,85 @@ namespace {
 const QString kTorrents = QStringLiteral("torrents");
 const QString kFiles = QStringLiteral("files");
 constexpr int kInfoNameMaxLength = 800;
+
+// Use the same full-text expression for each original path. Highlighting the
+// aggregate files document lets a phrase or AND clause span multiple paths.
+bool highlightMatchingPaths(Database& db, const QString& pathBlob, const FullTextQuery& query,
+    const QString& expression, QStringList& matches, const FullTextQuery::FuzzyTerm* fuzzy = nullptr,
+    const QDeadlineTimer* deadline = nullptr, const TorrentRepository::SearchQuery* request = nullptr)
+{
+    const auto expired = [&] {
+        return (deadline && deadline->hasExpired()) || (request && request->cancelled());
+    };
+    const auto paths = pathBlob.split(u'\n', Qt::SkipEmptyParts);
+    if (paths.isEmpty())
+        return true;
+    const QString marker = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString before = marker + u'[';
+    const QString after = u']' + marker;
+    const QString suffix = QStringLiteral("), 'files', %1, 0 AS limit, 1 AS force_all_words, 1 AS allow_empty, "
+                                          "%2 AS before_match, %3 AS after_match)")
+        .arg(sql::quote(expression), sql::quote(before), sql::quote(after));
+    QStringList batch;
+    QSet<QString> seen;
+    qsizetype bytes = 0;
+    const auto flush = [&] {
+        if (batch.isEmpty())
+            return true;
+        if (expired())
+            return false;
+        bool ok = false;
+        const auto rows = db.query(QStringLiteral("CALL SNIPPETS((") + batch.join(u',') + suffix, {}, &ok);
+        if (!ok || rows.size() != batch.size())
+            return false;
+        for (const auto& row : rows) {
+            QString snippet = row.value(QStringLiteral("snippet")).toString();
+            if (snippet.contains(before) && snippet.contains(after))
+                matches.append(snippet.replace(before, QStringLiteral("<b>")).replace(after, QStringLiteral("</b>")));
+        }
+        batch.clear();
+        bytes = 0;
+        return true;
+    };
+
+    for (const QString& path : paths) {
+        if (expired())
+            return false;
+        if (seen.contains(path))
+            continue;
+        if (std::any_of(query.continuousTerms().cbegin(), query.continuousTerms().cend(),
+                [&path](const QString& term) { return !path.contains(term); }))
+            continue;
+        if (fuzzy && !fuzzy->matches(path))
+            continue;
+        seen.insert(path);
+        const QString quoted = sql::quote(path);
+        const auto pathBytes = quoted.toUtf8().size() + 1;
+        if ((batch.size() >= 128 || bytes + pathBytes > Database::MaxStatementBytes / 2) && !flush())
+            return false;
+        batch.append(quoted);
+        bytes += pathBytes;
+    }
+    return flush();
+}
+
+struct RankedHit {
+    SearchHit hit;
+    QVariant sortKey;
+};
+
+bool betterHit(const RankedHit& a, const RankedHit& b, const QString& sortColumn, bool descending)
+{
+    if (sortColumn == QLatin1String("name")) {
+        const int order = QString::compare(a.sortKey.toString(), b.sortKey.toString(), Qt::CaseInsensitive);
+        if (order != 0)
+            return descending ? order > 0 : order < 0;
+    } else if (!sortColumn.isEmpty() && a.sortKey.toLongLong() != b.sortKey.toLongLong()) {
+        return descending ? a.sortKey.toLongLong() > b.sortKey.toLongLong()
+                          : a.sortKey.toLongLong() < b.sortKey.toLongLong();
+    }
+    return a.hit.torrent.id < b.hit.torrent.id;
+}
 
 // Split the "\n"-joined path/size blobs stored in the files table back into a
 // file list.
@@ -104,14 +190,68 @@ void applyRangeFilters(SelectQuery& builder, const TorrentRepository::SearchQuer
 
 TorrentRepository::TorrentRepository(Database* db, QObject* parent) : QObject(parent), db_(db) { }
 
+void TorrentRepository::closeCurrentThreadConnection() { db_->closeCurrentThreadConnection(); }
+
+TorrentRepository::WriteGuard::WriteGuard(TorrentRepository* repository)
+    : repository_(repository), lock_(repository->writeMutex_, std::defer_lock)
+{
+    QElapsedTimer wait;
+    const auto* app = QCoreApplication::instance();
+    if (app && QThread::currentThread() == app->thread())
+        wait.start();
+    lock_.lock();
+    if (wait.isValid() && wait.elapsed() >= 250)
+        qWarning() << "[MainThread] index write lock waited" << wait.elapsed() << "ms";
+    ++repository_->writeDepth_;
+}
+
+TorrentRepository::WriteGuard::~WriteGuard() { unlock(); }
+
+void TorrentRepository::WriteGuard::unlock()
+{
+    if (!lock_.owns_lock()) return;
+    QVector<std::function<void()>> pending;
+    if (--repository_->writeDepth_ == 0) pending.swap(repository_->notifications_);
+    // Posting under the lock preserves commit order; receivers execute after unlock.
+    for (auto& notification : pending)
+        QMetaObject::invokeMethod(repository_, std::move(notification), Qt::QueuedConnection);
+    lock_.unlock();
+}
+
+void TorrentRepository::notify(std::function<void()> notification)
+{
+    notifications_.append(std::move(notification));
+}
+
 TorrentRepository::Statistics TorrentRepository::statistics() const
 {
     QMutexLocker lock(&statsMutex_);
-    return stats_;
+    auto copy = stats_;
+    copy.exact = !statisticsDirty_.load();
+    return copy;
+}
+
+bool TorrentRepository::reconcileStatistics()
+{
+    WriteGuard write(this);
+    if (statisticsDirty_) primeFromDatabase();
+    return !statisticsDirty_;
+}
+
+bool TorrentRepository::takeConfirmedInsert(const QString& hash)
+{
+    WriteGuard write(this);
+    if (!unconfirmedInserts_.contains(hash)) return false;
+    const auto slot = resolve(hash);
+    return !slot.failed && slot.ours && unconfirmedInserts_.remove(hash);
 }
 
 void TorrentRepository::bumpStatistics(qint64 torrents, qint64 files, qint64 totalSize)
 {
+    if (statisticsDirty_) {
+        primeFromDatabase();
+        return; // recount includes this write; applying its delta would double count
+    }
     Statistics now;
     {
         QMutexLocker lock(&statsMutex_);
@@ -123,13 +263,17 @@ void TorrentRepository::bumpStatistics(qint64 torrents, qint64 files, qint64 tot
         stats_.totalSize = qMax(0LL, stats_.totalSize + totalSize);
         now = stats_;
     }
-    emit statisticsChanged(now.torrents, now.files, now.totalSize);
+    notify([this, now] { emit statisticsChanged(now.torrents, now.files, now.totalSize); });
 }
 
 void TorrentRepository::primeFromDatabase()
 {
+    WriteGuard write(this);
+    bool ok = false;
     const auto rows = db_->query(QStringLiteral("SELECT COUNT(*) AS cnt, SUM(files) AS numfiles, "
-                                                "SUM(size) AS totalsize FROM torrents"));
+                                                "SUM(size) AS totalsize FROM torrents"), {}, &ok);
+    statisticsDirty_ = !ok;
+    if (!ok) return;
     if (!rows.isEmpty()) {
         QMutexLocker lock(&statsMutex_);
         stats_.torrents = rows.first().value(QStringLiteral("cnt")).toLongLong();
@@ -138,7 +282,7 @@ void TorrentRepository::primeFromDatabase()
     }
     const Statistics primed = statistics();
     qInfo() << "[TorrentRepository] primed:" << primed.torrents << "torrents," << primed.files << "files";
-    emit statisticsChanged(primed.torrents, primed.files, primed.totalSize);
+    notify([this, primed] { emit statisticsChanged(primed.torrents, primed.files, primed.totalSize); });
 }
 
 // ---------------------------------------------------------------------------
@@ -158,8 +302,10 @@ TorrentRepository::RowSlot TorrentRepository::resolve(const QString& hash, bool 
     // a get() on the same id — the crawler's insert path asks every torrent this
     // question, so the columns are only paid for when someone needs them.
     const QString columns = withRow ? QStringLiteral("*") : QStringLiteral("hash");
+    bool ok = false;
     const auto rows
-        = db_->query(QStringLiteral("SELECT %1 FROM torrents WHERE id = ? LIMIT 1").arg(columns), { slot.id });
+        = db_->query(QStringLiteral("SELECT %1 FROM torrents WHERE id = ? LIMIT 1").arg(columns), { slot.id }, &ok);
+    slot.failed = !ok;
     if (rows.isEmpty())
         return slot;
 
@@ -228,24 +374,27 @@ QVariantMap TorrentRepository::filesRow(const QString& hash, const QVector<File>
 
 bool TorrentRepository::add(const Torrent& t)
 {
+    WriteGuard write(this);
     if (!t.isValid())
         return false;
     return add(t, resolve(t.hash));
 }
 
-bool TorrentRepository::add(const Torrent& t, const RowSlot& slot)
+bool TorrentRepository::add(const Torrent& t, const RowSlot& suppliedSlot)
 {
+    WriteGuard write(this);
     if (!t.isValid())
         return false;
 
     // A slot resolved for a different hash would send the write to a stranger's
     // row, so it is refused rather than re-resolved: a caller passing the wrong
     // one has a bug, and silently papering over it would hide it.
-    if (slot.id != rowIdFromHash(t.hash)) {
+    if (suppliedSlot.id != rowIdFromHash(t.hash)) {
         qWarning() << "[TorrentRepository] slot does not belong to" << t.hash << "- refusing to store";
         return false;
     }
-    if (slot.id == 0)
+    const RowSlot slot = resolve(t.hash);
+    if (slot.failed || slot.id == 0)
         return false;
     if (slot.collided()) {
         qWarning() << "[TorrentRepository] row id collision, refusing to store" << t.hash;
@@ -263,11 +412,12 @@ bool TorrentRepository::add(const Torrent& t, const RowSlot& slot)
     // REPLACE rather than INSERT: the id is derived, and Manticore rejects an
     // INSERT onto an id that already exists. The slot check above proved it is
     // free, so this only guards against a concurrent writer claiming it first.
+    // Store details first: a failed file write must not leave a new summary
+    // looking fully indexed and suppressing subsequent metadata fetches.
+    if (!t.fileList.isEmpty() && !saveFiles(t.hash, t.fileList))
+        return false;
     if (!db_->replace(kTorrents, values))
         return false;
-
-    if (!t.fileList.isEmpty())
-        saveFiles(t.hash, t.fileList);
 
     bumpStatistics(1, t.files, t.size);
     return true;
@@ -275,6 +425,7 @@ bool TorrentRepository::add(const Torrent& t, const RowSlot& slot)
 
 bool TorrentRepository::update(const Torrent& t)
 {
+    WriteGuard write(this);
     if (!t.isValid())
         return false;
 
@@ -289,7 +440,7 @@ bool TorrentRepository::update(const Torrent& t)
     // Every caller passes a Torrent it just read back with get(), so the row
     // rebuilt here is complete rather than a partial overwrite.
     const RowSlot slot = resolve(t.hash);
-    if (slot.id == 0)
+    if (slot.failed || !slot.taken || slot.id == 0)
         return false;
     if (slot.collided()) {
         qWarning() << "[TorrentRepository] row id collision, refusing to update" << t.hash;
@@ -302,12 +453,34 @@ bool TorrentRepository::update(const Torrent& t)
 
     if (!db_->replace(kTorrents, values))
         return false;
-    emit torrentUpdated(t.hash);
+    notify([this, hash = t.hash] { emit torrentUpdated(hash); });
     return true;
+}
+
+bool TorrentRepository::updateVotes(const QString& hash, int good, int bad, bool keepMaximum)
+{
+    WriteGuard write(this);
+    const auto stored = get(hash);
+    if (!stored) return false;
+    if (keepMaximum) { good = qMax(good, stored->good); bad = qMax(bad, stored->bad); }
+    if (!db_->update(kTorrents, {{"good", good}, {"bad", bad}}, {{"id", stored->id}})) return false;
+    notify([this, hash] { emit torrentUpdated(hash); });
+    return true;
+}
+
+std::optional<Torrent> TorrentRepository::incrementVote(const QString& hash, bool good)
+{
+    WriteGuard write(this);
+    auto stored = get(hash);
+    if (!stored) return std::nullopt;
+    if (good) ++stored->good; else ++stored->bad;
+    if (!updateVotes(hash, stored->good, stored->bad)) return std::nullopt;
+    return stored;
 }
 
 bool TorrentRepository::remove(const QString& hash)
 {
+    WriteGuard write(this);
     qint64 removedSize = 0;
     int removedFiles = 0;
     const qint64 id = rowIdFromHash(hash);
@@ -324,10 +497,10 @@ bool TorrentRepository::remove(const QString& hash)
         removedFiles = rows.first().value(QStringLiteral("files")).toInt();
     }
 
-    db_->remove(kTorrents, { { "id", id } });
-    db_->remove(kFiles, { { "id", id } });
+    if (!db_->remove(kFiles, {{"id", id}}) || !db_->remove(kTorrents, {{"id", id}}))
+        return false;
 
-    if (removedSize > 0 || removedFiles > 0) {
+    if (!rows.isEmpty()) {
         bumpStatistics(-1, -removedFiles, -removedSize);
     }
     return true;
@@ -401,27 +574,67 @@ QVector<Torrent> TorrentRepository::selectTorrents(const QString& sql, const QVa
 
 QVector<SearchHit> TorrentRepository::searchTorrents(const SearchQuery& q)
 {
-    QVector<SearchHit> hits;
-    if (q.text.isEmpty())
-        return hits;
+    if (q.fuzzy && !infohash::isValid(q.text.trimmed()))
+        return searchWithFuzzy(q, false);
+    return searchTorrentsStrict(q);
+}
 
-    SelectQuery builder(kTorrents);
-
-    static const QRegularExpression hexRe(QStringLiteral("^[0-9a-fA-F]{40}$"));
-    const bool byHash = hexRe.match(q.text).hasMatch();
-    if (byHash)
-        builder.whereEq(QStringLiteral("id"), rowIdFromHash(q.text));
-    else
-        builder.matchAgainst(q.text);
-
+void TorrentRepository::applySearchFilters(SelectQuery& builder, const SearchQuery& q)
+{
     if (q.safeSearch)
         builder.whereRaw(QStringLiteral("contentCategory != %1").arg(domain::toId(ContentCategory::XXX)));
     builder.whereRaw(contentTypeFilter(q.contentType));
     applyRangeFilters(builder, q);
+}
+
+QVector<SearchHit> TorrentRepository::searchTorrentsStrict(const SearchQuery& q, bool stableWindow)
+{
+    QVector<SearchHit> hits;
+    const QString text = q.text.trimmed();
+    if (text.isEmpty() || q.cancelled())
+        return hits;
+
+    SelectQuery builder(kTorrents);
+
+    const bool byHash = infohash::isValid(text);
+    if (byHash) {
+        builder.whereEq(QStringLiteral("id"), rowIdFromHash(text));
+    } else {
+        const FullTextQuery fullText = FullTextQuery::parse(text);
+        if (fullText.error() != FullTextQuery::Error::None || fullText.isEmpty())
+            return hits;
+        builder.matchAgainst(fullText, true);
+
+        // Full-text positions treat punctuation as a separator without a gap.
+        // Require each unquoted continuous run in the original indexed name
+        // before LIMIT so rejected rows cannot consume a page.
+        QStringList predicates;
+        const QString infoNameLength = sql::quote(QStringLiteral("(?s)^.{1,%1}$").arg(kInfoNameMaxLength - 1));
+        for (const QString& term : fullText.continuousTerms()) {
+            // The parser takes these runs from a restricted script character
+            // class, so each term is also a literal in the regex engine.
+            const QString literal = sql::quote(term);
+            predicates.append(QStringLiteral("(REGEX(name, %1) OR (REGEX(info.name, %1) AND REGEX(info.name, %2)))")
+                .arg(literal, infoNameLength));
+        }
+        if (!predicates.isEmpty()) {
+            builder.columns(QStringLiteral("*, (%1) AS continuous_match").arg(predicates.join(QStringLiteral(" AND "))));
+            builder.whereEq(QStringLiteral("continuous_match"), 1);
+        }
+    }
+
+    applySearchFilters(builder, q);
 
     const QString sortColumn = resolveSortColumn(q.sort);
     if (!sortColumn.isEmpty())
         builder.orderBy(sortColumn, q.descending);
+    if (stableWindow) {
+        builder.withStableOrder();
+        if (q.limit > 1000) {
+            const qint64 available = qMax<qint64>(1000, db_->count(kTorrents));
+            builder.maxMatches(static_cast<int>(qMin<qint64>(q.limit, available)));
+        }
+    }
     builder.limit(q.offset, q.limit);
 
     for (const auto& row : db_->query(builder.build())) {
@@ -429,7 +642,7 @@ QVector<SearchHit> TorrentRepository::searchTorrents(const SearchQuery& q)
         hit.torrent = rowToTorrent(row);
         // An id lookup can land on a different torrent that shares the slot;
         // a hash search must not answer with it.
-        if (byHash && !sameHash(hit.torrent.hash, q.text))
+        if (byHash && !sameHash(hit.torrent.hash, text))
             continue;
         hits.append(hit);
     }
@@ -438,69 +651,293 @@ QVector<SearchHit> TorrentRepository::searchTorrents(const SearchQuery& q)
 
 QVector<SearchHit> TorrentRepository::searchFiles(const SearchQuery& q)
 {
-    QVector<SearchHit> hits;
-    if (q.text.isEmpty())
-        return hits;
+    if (q.fuzzy && !infohash::isValid(q.text.trimmed()))
+        return searchWithFuzzy(q, true);
 
-    // SNIPPET highlights matching file paths; MATCH selects the rows.
-    const QString sql = QStringLiteral("SELECT *, SNIPPET(path, ?, 'around=100', "
-                                       "'force_all_words=1') AS snippet FROM "
-                                       "files WHERE MATCH(?) LIMIT ?,?");
-    const auto fileRows = db_->query(sql, { q.text, sql::escapeMatch(q.text), q.offset, q.limit });
-    if (fileRows.isEmpty())
-        return hits;
+    const FullTextQuery fullText = FullTextQuery::parse(q.text);
+    if (fullText.error() != FullTextQuery::Error::None || fullText.isEmpty() || q.offset < 0 || q.limit <= 0)
+        return {};
 
-    QHash<QString, QStringList> snippetsByHash;
-    QStringList orderedHashes;
-    for (const auto& row : fileRows) {
-        const QString hash = row.value(QStringLiteral("hash")).toString();
-        for (const QString& line : row.value(QStringLiteral("snippet")).toString().split(QLatin1Char('\n'))) {
-            if (line.contains(QLatin1String("<b>"))) {
-                if (!snippetsByHash.contains(hash))
-                    orderedHashes << hash;
-                snippetsByHash[hash].append(line);
-            }
+    const QString expression = fullText.expression(false);
+    const QString sortColumn = resolveSortColumn(q.sort);
+    const QString sortKey = sortColumn.toLower();
+    const qint64 needed = static_cast<qint64>(q.offset) + q.limit;
+    const auto better = [&](const RankedHit& a, const RankedHit& b) {
+        return betterHit(a, b, sortColumn, q.descending);
+    };
+
+    // Page through MATCH candidates by id instead of using an index offset,
+    // which stops at max_matches. Explicit sorts keep only the best requested
+    // window while examining all candidate batches.
+    QVector<RankedHit> window;
+    constexpr int batchSize = 128;
+    qint64 cursor = 0;
+    while (!sortColumn.isEmpty() || window.size() < needed) {
+        if (q.cancelled())
+            return {};
+        bool ok = false;
+        const auto candidates = db_->query(SelectQuery(kFiles)
+                .columns(QStringLiteral("id, hash, path"))
+                .matchAgainst(fullText, false)
+                .whereRaw(QStringLiteral("id > %1").arg(cursor))
+                .orderBy(QStringLiteral("id"), false)
+                .limit(0, batchSize)
+                .build(), {}, &ok);
+        if (!ok)
+            return {};
+        if (candidates.isEmpty())
+            break;
+        cursor = candidates.last().value(QStringLiteral("id")).toLongLong();
+
+        QVector<qint64> parentIds;
+        for (const auto& candidate : candidates) {
+            const qint64 id = candidate.value(QStringLiteral("id")).toLongLong();
+            // The canonical id gives one path document per hash, even when a
+            // detached legacy row or an id collision is present.
+            if (id == rowIdFromHash(candidate.value(QStringLiteral("hash")).toString()))
+                parentIds.append(id);
         }
-    }
-    if (orderedHashes.isEmpty())
-        return hits;
-
-    // The content-type filter applies to the parent torrent, so it belongs on
-    // this lookup rather than on the file-path MATCH above.
-    QHash<qint64, QStringList> wantedParents;
-    const QVector<qint64> parentIds = idsFor(orderedHashes, wantedParents);
-    SelectQuery parents(kTorrents);
-    parents.whereInIds(QStringLiteral("id"), parentIds);
-    parents.whereRaw(contentTypeFilter(q.contentType));
-    applyRangeFilters(parents, q);
-    for (const auto& row : db_->query(parents.build())) {
-        Torrent t = rowToTorrent(row);
-        if (!wantedMatches(wantedParents.value(t.id), t.hash))
-            continue; // id collision
-        if (q.safeSearch && t.contentCategory == ContentCategory::XXX)
+        if (parentIds.isEmpty())
             continue;
 
-        SearchHit hit;
-        hit.torrent = t;
-        hit.fromFileMatch = true;
-        hit.matchingPaths = snippetsByHash.value(t.hash);
-        // File-match hits carry only the matched paths, so give consumers a
-        // lightweight fileList built from them (sizes are unknown here).
-        for (const QString& path : hit.matchingPaths)
-            hit.torrent.fileList.append(File { path, 0 });
-        hits.append(hit);
+        SelectQuery parents(kTorrents);
+        parents.whereInIds(QStringLiteral("id"), parentIds)
+            .limit(0, parentIds.size());
+        applySearchFilters(parents, q);
+        QHash<qint64, QVariantMap> parentsById;
+        for (const auto& row : db_->query(parents.build(), {}, &ok))
+            parentsById.insert(row.value(QStringLiteral("id")).toLongLong(), row);
+        if (!ok)
+            return {};
+
+        for (const auto& candidate : candidates) {
+            const qint64 id = candidate.value(QStringLiteral("id")).toLongLong();
+            const auto parent = parentsById.constFind(id);
+            if (parent == parentsById.cend()
+                || !sameHash(parent->value(QStringLiteral("hash")).toString(), candidate.value(QStringLiteral("hash")).toString()))
+                continue;
+            RankedHit ranked;
+            ranked.hit.torrent = rowToTorrent(*parent);
+            ranked.hit.fromFileMatch = true;
+            ranked.sortKey = parent->value(sortKey);
+            if (window.size() == needed && !better(ranked, window.front()))
+                continue;
+            if (!highlightMatchingPaths(*db_, candidate.value(QStringLiteral("path")).toString(), fullText, expression,
+                    ranked.hit.matchingPaths, nullptr, nullptr, &q))
+                return {};
+            if (ranked.hit.matchingPaths.isEmpty())
+                continue;
+
+            if (window.size() == needed) {
+                std::pop_heap(window.begin(), window.end(), better);
+                window.pop_back();
+            }
+            window.append(std::move(ranked));
+            std::push_heap(window.begin(), window.end(), better);
+            if (sortColumn.isEmpty() && window.size() == needed)
+                break;
+        }
     }
 
-    if (const QString column = resolveSortColumn(q.sort); !column.isEmpty()) {
-        std::sort(hits.begin(), hits.end(), [&](const SearchHit& a, const SearchHit& b) {
-            if (column == QLatin1String("seeders"))
-                return q.descending ? a.torrent.seeders > b.torrent.seeders : a.torrent.seeders < b.torrent.seeders;
-            if (column == QLatin1String("size"))
-                return q.descending ? a.torrent.size > b.torrent.size : a.torrent.size < b.torrent.size;
-            return false;
-        });
-    }
+    std::sort_heap(window.begin(), window.end(), better);
+    QVector<SearchHit> hits;
+    for (qsizetype i = q.offset; i < window.size(); ++i)
+        hits.append(std::move(window[i].hit));
     return hits;
+}
+
+QVector<SearchHit> TorrentRepository::searchWithFuzzy(const SearchQuery& q, bool files)
+{
+    if (q.offset < 0 || q.limit <= 0 || q.cancelled())
+        return {};
+    const FullTextQuery query = FullTextQuery::parse(q.text);
+    const auto terms = query.fuzzyTerms();
+    const qint64 needed = static_cast<qint64>(q.offset) + q.limit;
+    SearchQuery strict = q;
+    strict.fuzzy = false;
+    if (terms.isEmpty() || needed > std::numeric_limits<int>::max())
+        return files ? searchFiles(strict) : searchTorrentsStrict(strict);
+
+    // Use the same strict prefix for every page. If it does not fill the
+    // requested window, it also contains every hash to exclude from fuzzy hits.
+    strict.offset = 0;
+    strict.limit = static_cast<int>(needed);
+    auto exact = files ? searchFiles(strict) : searchTorrentsStrict(strict, true);
+    if (q.cancelled())
+        return {};
+    if (exact.size() >= needed)
+        return exact.mid(q.offset, q.limit);
+    QSet<QString> strictHashes;
+    for (const auto& hit : exact)
+        strictHashes.insert(infohash::normalize(hit.torrent.hash));
+
+    constexpr int termLimit = 4;
+    constexpr int rowsPerTerm = 64;
+    constexpr int alternativesLimit = 16;
+    constexpr int timeLimitMs = 150;
+    constexpr int selectLimitMs = 40;
+    qsizetype remainingText = 256 * 1024;
+    int examined = 0;
+    const QDeadlineTimer deadline(timeLimitMs, Qt::PreciseTimer);
+    const QString table = files ? kFiles : kTorrents;
+    const QString sortColumn = resolveSortColumn(q.sort);
+    const QString sortKey = sortColumn.toLower();
+    QHash<QString, RankedHit> fuzzyHits;
+    QString budgetReason;
+    if (terms.size() > termLimit)
+        budgetReason = QStringLiteral("term limit");
+    bool aborted = false;
+
+    for (const auto& term : terms.first(qMin(terms.size(), qsizetype(termLimit)))) {
+        if (q.cancelled())
+            return {};
+        if (deadline.hasExpired())
+            break;
+        QStringList alternatives = term.anchors();
+        if (!term.continuous) {
+            // Probe only exact dictionary keys. This works against both RT
+            // tables without an infix index or a dictionary-wide regex.
+            bool ok = false;
+            auto keywords = db_->query(QStringLiteral("CALL KEYWORDS(?, ?, 1 AS stats)"),
+                { alternatives.join(u' '), table }, &ok);
+            if (!ok) {
+                aborted = true;
+                break;
+            }
+            std::sort(keywords.begin(), keywords.end(), [](const auto& a, const auto& b) {
+                const qint64 aDocs = a.value("docs").toLongLong();
+                const qint64 bDocs = b.value("docs").toLongLong();
+                if (aDocs == bDocs)
+                    return a.value("normalized").toString() < b.value("normalized").toString();
+                return aDocs > bDocs;
+            });
+            alternatives.clear();
+            for (const auto& row : keywords) {
+                if (row.value("docs").toLongLong() <= 0)
+                    break;
+                if (alternatives.size() == alternativesLimit) {
+                    budgetReason = QStringLiteral("dictionary limit");
+                    break;
+                }
+                alternatives.append(row.value("normalized").toString());
+            }
+        }
+        if (deadline.hasExpired())
+            break;
+        if (alternatives.isEmpty())
+            continue;
+
+        const auto variant = query.withAlternatives(term.index, alternatives);
+        const QString expression = files ? variant.expression(false) : QString();
+        SelectQuery candidates(table);
+        candidates.matchAgainst(variant, !files).limit(0, rowsPerTerm + 1);
+        if (files) {
+            candidates.columns(QStringLiteral("id, hash, path")).orderBy(QStringLiteral("id"), false);
+        } else {
+            applySearchFilters(candidates, q);
+            candidates.orderBy(sortColumn.isEmpty() ? QStringLiteral("id") : sortColumn,
+                !sortColumn.isEmpty() && q.descending);
+            if (!sortColumn.isEmpty())
+                candidates.withStableOrder();
+        }
+        const int timeLeft = static_cast<int>(deadline.remainingTime());
+        const int queryLimit = qBound(1, timeLeft, selectLimitMs);
+        bool ok = false;
+        const auto rows = db_->query(candidates.maxQueryTime(queryLimit).build(), {}, &ok);
+        if (!ok || timeLeft - deadline.remainingTime() >= queryLimit) {
+            aborted = true;
+            budgetReason = ok ? QStringLiteral("index time limit") : QStringLiteral("index query failed");
+            break;
+        }
+        if (rows.size() > rowsPerTerm)
+            budgetReason = QStringLiteral("candidate limit");
+
+        QHash<qint64, QVariantMap> parentsById;
+        const auto page = rows.first(qMin(rows.size(), qsizetype(rowsPerTerm)));
+        if (files && !page.isEmpty()) {
+            QVector<qint64> ids;
+            for (const auto& row : page)
+                ids.append(row.value("id").toLongLong());
+            SelectQuery parents(kTorrents);
+            parents.whereInIds("id", ids).limit(0, ids.size());
+            applySearchFilters(parents, q);
+            const int parentLimit = qBound(1, static_cast<int>(deadline.remainingTime()), selectLimitMs);
+            for (const auto& row : db_->query(parents.maxQueryTime(parentLimit).build(), {}, &ok))
+                parentsById.insert(row.value("id").toLongLong(), row);
+            if (!ok) {
+                aborted = true;
+                break;
+            }
+        }
+
+        for (const auto& row : page) {
+            if (deadline.hasExpired())
+                break;
+            ++examined;
+            const QString hash = infohash::normalize(row.value("hash").toString());
+            if (strictHashes.contains(hash) || (!files && fuzzyHits.contains(hash)))
+                continue;
+            const qint64 id = row.value("id").toLongLong();
+            const auto parent = parentsById.constFind(id);
+            if (files && (parent == parentsById.cend() || id != rowIdFromHash(hash)
+                             || !sameHash(parent->value("hash").toString(), hash)))
+                continue;
+
+            RankedHit ranked;
+            const auto& torrentRow = files ? *parent : row;
+            ranked.hit.torrent = rowToTorrent(torrentRow);
+            ranked.sortKey = torrentRow.value(sortKey);
+            ranked.hit.fuzzy = true;
+            ranked.hit.fromFileMatch = files;
+            const QString source = files ? row.value("path").toString() : buildNameIndex(ranked.hit.torrent);
+            if (source.size() > remainingText) {
+                budgetReason = QStringLiteral("verification text limit");
+                continue;
+            }
+            remainingText -= source.size();
+            if (files) {
+                if (!highlightMatchingPaths(*db_, source, variant, expression, ranked.hit.matchingPaths, &term, &deadline, &q)) {
+                    aborted = true;
+                    break;
+                }
+                if (ranked.hit.matchingPaths.isEmpty())
+                    continue;
+            } else if (!term.matches(source) || std::any_of(variant.continuousTerms().cbegin(),
+                           variant.continuousTerms().cend(), [&](const QString& word) { return !source.contains(word); })) {
+                continue;
+            }
+            auto existing = fuzzyHits.find(hash);
+            if (existing == fuzzyHits.end()) {
+                fuzzyHits.insert(hash, std::move(ranked));
+            } else {
+                for (const QString& path : ranked.hit.matchingPaths) {
+                    if (!existing->hit.matchingPaths.contains(path))
+                        existing->hit.matchingPaths.append(path);
+                }
+            }
+        }
+        if (aborted)
+            break;
+    }
+
+    if (aborted || deadline.hasExpired()) {
+        qDebug() << "[Search] fuzzy pass discarded:" << (deadline.hasExpired() ? QStringLiteral("time limit")
+                                        : (budgetReason.isEmpty() ? QStringLiteral("query failed") : budgetReason))
+                 << "after" << examined << "candidate rows";
+        return exact.mid(q.offset, q.limit);
+    }
+    if (!budgetReason.isEmpty())
+        qDebug() << "[Search] fuzzy pass bounded by" << budgetReason << "after" << examined << "candidate rows";
+    auto sorted = fuzzyHits.values();
+    std::sort(sorted.begin(), sorted.end(), [&](const RankedHit& a, const RankedHit& b) {
+        return betterHit(a, b, sortColumn, q.descending);
+    });
+    for (const auto& candidate : sorted) {
+        if (exact.size() == needed)
+            break;
+        exact.append(candidate.hit);
+    }
+    return exact.mid(q.offset, q.limit);
 }
 
 QVector<Torrent> TorrentRepository::recent(int limit)
@@ -553,8 +990,9 @@ QVector<Torrent> TorrentRepository::random(int limit, bool includeFiles)
     return results;
 }
 
-QHash<QString, Torrent> TorrentRepository::getMany(const QStringList& hashes, QSet<QString>* collided)
+QHash<QString, Torrent> TorrentRepository::getMany(const QStringList& hashes, QSet<QString>* collided, bool* ok)
 {
+    if (ok) *ok = true;
     QHash<QString, Torrent> result;
     if (hashes.isEmpty())
         return result;
@@ -562,13 +1000,18 @@ QHash<QString, Torrent> TorrentRepository::getMany(const QStringList& hashes, QS
     QHash<qint64, QStringList> wanted;
     const QVector<qint64> ids = idsFor(hashes, wanted);
     const QString sql = SelectQuery(kTorrents).whereInIds(QStringLiteral("id"), ids).limit(0, ids.size()).build();
-    for (const Torrent& t : selectTorrents(sql)) {
+    bool queryOk = false;
+    const auto rows = db_->query(sql, {}, &queryOk);
+    if (ok) *ok = queryOk;
+    if (!queryOk) return result;
+    for (const auto& row : rows) {
+        const Torrent t = rowToTorrent(row);
         // One row answers every hash that asked for its id: the one it actually
         // belongs to is found, and each of the others lost the slot and must be
         // reported so the caller drops it instead of writing over this row.
         for (const QString& want : wanted.value(t.id)) {
             if (sameHash(t.hash, want))
-                result.insert(t.hash, t);
+                result.insert(want, t);
             else if (collided)
                 *collided += want;
         }
@@ -578,73 +1021,133 @@ QHash<QString, Torrent> TorrentRepository::getMany(const QStringList& hashes, QS
 
 int TorrentRepository::addMany(const QVector<Torrent>& torrents)
 {
-    if (torrents.isEmpty())
-        return 0;
+    int inserted = 0;
+    for (const auto& item : addManyConfirmed(torrents))
+        if (item.status == PersistStatus::Inserted) ++inserted;
+    return inserted;
+}
 
-    QVector<QVariantMap> torrentRows;
-    QVector<QVariantMap> fileRows;
-    torrentRows.reserve(torrents.size());
-    qint64 addedFiles = 0;
-    qint64 addedSize = 0;
-    // Which hash already claimed each row id in this batch. Callers dedupe against
-    // the *index* before getting here (insertBatch does it with one getMany), but
-    // nothing dedupes the batch against itself, and two rows sharing an id inside
-    // one REPLACE are resolved by Manticore keeping whichever it applies last.
-    QHash<qint64, QString> claimedBy;
-    claimedBy.reserve(torrents.size());
-
-    for (const Torrent& t : torrents) {
-        if (!t.isValid())
-            continue;
-        // The same refusal add() makes, and for the same reason: a hash that
-        // derives to id 0 is one Manticore auto-assigns an id for, producing a
-        // row no lookup by hash can reach while it still counts towards the
-        // statistics and is re-inserted on every import. Validation upstream
-        // should already have caught it — this is the guard on the write itself,
-        // which is where the invariant has to hold.
-        const qint64 id = rowIdFromHash(t.hash);
-        if (id == 0) {
-            qWarning() << "[TorrentRepository] unusable hash, refusing to store" << t.hash;
-            continue;
-        }
-        // One id may leave this loop once. Both cases that reach here are silent
-        // corruption otherwise: the batch write has no per-row outcome, so the
-        // loser is neither stored nor reported, yet the statistics below count it.
-        const auto claimed = claimedBy.constFind(id);
-        if (claimed != claimedBy.constEnd()) {
-            // A hash repeated inside one dump batch is ordinary — same torrent,
-            // same row, nothing lost by writing it once.
-            if (!sameHash(*claimed, t.hash)) {
-                // A genuine 63-bit collision between two torrents that are both new
-                // to the index. Neither add() nor the caller's getMany() can catch
-                // this one: there is no stored row yet for either to compare against.
-                qWarning() << "[TorrentRepository] row id collision inside batch, refusing to store" << t.hash << "- id"
-                           << id << "already claimed by" << *claimed;
-            }
-            continue;
-        }
-        claimedBy.insert(id, t.hash);
-
-        torrentRows.append(torrentRow(t));
-        if (!t.fileList.isEmpty())
-            fileRows.append(filesRow(t.hash, t.fileList));
-        addedFiles += t.files;
-        addedSize += t.size;
+QVector<TorrentRepository::PersistItem> TorrentRepository::addManyConfirmed(const QVector<Torrent>& torrents)
+{
+    WriteGuard write(this);
+    QVector<PersistItem> result;
+    if (torrents.isEmpty()) return result;
+    if (statisticsDirty_) primeFromDatabase();
+    if (torrents.size() > 500) {
+        for (int offset = 0; offset < torrents.size(); offset += 500)
+            result += addManyConfirmed(torrents.mid(offset, 500));
+        return result;
     }
-    if (torrentRows.isEmpty())
-        return 0;
+    QStringList hashes;
+    for (const auto& t : torrents) hashes.append(t.hash.toLower());
+    QSet<QString> collided;
+    bool ok = false;
+    const auto stored = getMany(hashes, &collided, &ok);
+    QVector<QVariantMap> fileRows, summaryRows;
+    QHash<qint64, int> index;
+    QHash<qint64, QVariantMap> expectedFiles;
+    for (auto t : torrents) {
+        t.hash = t.hash.toLower();
+        const auto id = rowIdFromHash(t.hash);
+        PersistItem item; item.hash = t.hash; item.torrent = t; item.stage = "lookup";
+        if (!ok || statisticsDirty_) item.error = "Database lookup/statistics reconciliation failed";
+        else if (!t.isValid() || id == 0) { item.status = PersistStatus::Invalid; item.error = "Invalid hash"; }
+        else if (collided.contains(t.hash)) { item.status = PersistStatus::Collision; item.error = "Row id collision"; }
+        else if (stored.contains(t.hash)) {
+            item.torrent = stored.value(t.hash);
+            item.status = unconfirmedInserts_.remove(t.hash) ? PersistStatus::Inserted : PersistStatus::Existing;
+        } else if (index.contains(id)) {
+            item.status = result[index.value(id)].hash == t.hash ? PersistStatus::Duplicate : PersistStatus::Collision;
+            item.error = "Duplicate hash or row id inside batch";
+        } else {
+            unconfirmedInserts_.remove(t.hash); // absent after an earlier uncertain write
+            index.insert(id, result.size());
+            if (!t.fileList.isEmpty()) {
+                auto row = filesRow(t.hash, t.fileList); fileRows.append(row); expectedFiles.insert(id, row);
+            }
+        }
+        result.append(std::move(item));
+    }
+    if (unconfirmedInserts_.size() + index.size() > 10000) {
+        for (auto position : index) {
+            result[position].stage = "reconcile";
+            result[position].error = "Unconfirmed insertion receipt capacity reached";
+        }
+        return result;
+    }
+    const auto files = db_->replaceManyConfirmed(kFiles, fileRows);
+    QSet<qint64> confirmedFiles = files.confirmed;
+    if (!files.uncertain.isEmpty()) {
+        QVector<qint64> ids(files.uncertain.begin(), files.uncertain.end());
+        bool readOk = false;
+        const auto rows = db_->query(SelectQuery(kFiles).whereInIds("id", ids).limit(0, ids.size()).build(), {}, &readOk);
+        if (readOk) for (const auto& row : rows) {
+            const auto id = row.value("id").toLongLong(); const auto expected = expectedFiles.value(id);
+            if (sameHash(row.value("hash").toString(), expected.value("hash").toString())
+                && row.value("path").toString() == expected.value("path").toString()
+                && row.value("size").toString() == expected.value("size").toString()) confirmedFiles.insert(id);
+        }
+    }
+    for (auto it = index.cbegin(); it != index.cend(); ++it) {
+        auto& item = result[it.value()];
+        if (!item.torrent.fileList.isEmpty() && !confirmedFiles.contains(it.key())) {
+            item.stage = "files"; item.error = files.rejected.contains(it.key()) ? "File row exceeds SQL byte limit" : "File write unconfirmed";
+            item.retryable = !files.rejected.contains(it.key());
+        } else summaryRows.append(torrentRow(item.torrent));
+    }
+    const auto summaries = db_->replaceManyConfirmed(kTorrents, summaryRows);
+    QSet<qint64> confirmed = summaries.confirmed;
+    if (!summaries.uncertain.isEmpty()) {
+        QStringList uncertainHashes;
+        for (auto id : summaries.uncertain) uncertainHashes.append(result[index.value(id)].hash);
+        bool readOk = false;
+        const auto recovered = getMany(uncertainHashes, nullptr, &readOk);
+        for (auto id : summaries.uncertain) {
+            const auto hash = result[index.value(id)].hash;
+            if (readOk && recovered.contains(hash)) confirmed.insert(id);
+            else if (!readOk) { unconfirmedInserts_.insert(hash); statisticsDirty_ = true; }
+        }
+    }
+    qint64 added = 0, addedFiles = 0, addedSize = 0;
+    for (auto it = index.cbegin(); it != index.cend(); ++it) {
+        auto& item = result[it.value()];
+        if (confirmed.contains(it.key())) {
+            item.status = PersistStatus::Inserted; item.stage = "summary";
+            ++added; addedFiles += item.torrent.files; addedSize += item.torrent.size;
+        } else if (item.error.isEmpty()) {
+            item.stage = "summary"; item.error = summaries.rejected.contains(it.key()) ? "Summary exceeds SQL byte limit" : "Summary write unconfirmed";
+            item.retryable = !summaries.rejected.contains(it.key());
+        }
+    }
+    if (added || statisticsDirty_) bumpStatistics(added, addedFiles, addedSize);
+    return result;
+}
 
-    // REPLACE rather than INSERT: Manticore fails an entire multi-row INSERT on a
-    // single duplicate id, and an id already held in the index by *this* torrent
-    // (a re-import, a retried batch) is a duplicate. The loop above is what keeps
-    // a batch from carrying two rows with one id into this statement.
-    if (!db_->replaceMany(kTorrents, torrentRows))
-        return 0;
-    if (!fileRows.isEmpty())
-        db_->replaceMany(kFiles, fileRows);
-
-    bumpStatistics(torrentRows.size(), addedFiles, addedSize);
-    return torrentRows.size();
+QHash<QString, domain::HashState> TorrentRepository::checkMany(const QStringList& hashes)
+{
+    QHash<QString, domain::HashState> result;
+    if (hashes.size() > 500) {
+        for (int offset = 0; offset < hashes.size(); offset += 500) result.insert(checkMany(hashes.mid(offset, 500)));
+        return result;
+    }
+    bool ok = false;
+    QSet<QString> collided;
+    const auto stored = getMany(hashes, &collided, &ok);
+    QStringList details;
+    for (auto it = stored.cbegin(); it != stored.cend(); ++it) details.append(it.key());
+    bool filesOk = true;
+    const auto files = filesOf(details, &filesOk);
+    for (const auto& hash : hashes) {
+        auto state = domain::HashState::Failed;
+        if (ok) {
+            if (collided.contains(hash)) state = domain::HashState::Collision;
+            else if (!stored.contains(hash)) state = domain::HashState::Missing;
+            else if (filesOk) state = stored.value(hash).files > 0 && files.value(hash).size() >= stored.value(hash).files
+                ? domain::HashState::Known : domain::HashState::Incomplete;
+        }
+        result.insert(hash, state);
+    }
+    return result;
 }
 
 QVector<Torrent> TorrentRepository::pageAfterId(qint64 afterId, int limit)
@@ -675,8 +1178,9 @@ QVector<File> TorrentRepository::filesOf(const QString& hash)
         rows.first().value(QStringLiteral("path")).toString(), rows.first().value(QStringLiteral("size")).toString());
 }
 
-QHash<QString, QVector<File>> TorrentRepository::filesOf(const QStringList& hashes)
+QHash<QString, QVector<File>> TorrentRepository::filesOf(const QStringList& hashes, bool* ok)
 {
+    if (ok) *ok = true;
     QHash<QString, QVector<File>> result;
     if (hashes.isEmpty())
         return result;
@@ -686,25 +1190,29 @@ QHash<QString, QVector<File>> TorrentRepository::filesOf(const QStringList& hash
     // The LIMIT is not optional: Manticore returns 20 rows for a SELECT without
     // one, which would silently drop most of the batch.
     const QString sql = SelectQuery(kFiles).whereInIds(QStringLiteral("id"), ids).limit(0, ids.size()).build();
-    for (const auto& row : db_->query(sql)) {
+    bool queryOk = false;
+    const auto rows = db_->query(sql, {}, &queryOk);
+    if (ok) *ok = queryOk;
+    for (const auto& row : rows) {
         const QString hash = row.value(QStringLiteral("hash")).toString();
         if (!wantedMatches(wanted.value(row.value(QStringLiteral("id")).toLongLong()), hash))
             continue; // id collision
-        result[hash]
-            = parseFileBlob(row.value(QStringLiteral("path")).toString(), row.value(QStringLiteral("size")).toString());
+        for (const auto& want : wanted.value(row.value("id").toLongLong()))
+            if (sameHash(want, hash)) result[want] = parseFileBlob(row.value("path").toString(), row.value("size").toString());
     }
     return result;
 }
 
-void TorrentRepository::saveFiles(const QString& hash, const QVector<File>& files)
+bool TorrentRepository::saveFiles(const QString& hash, const QVector<File>& files)
 {
+    WriteGuard write(this);
     if (files.isEmpty())
-        return;
+        return false;
 
     // One statement: the files row carries the torrent's own id, so replacing it
     // in place is exact. The old delete + insert handed the row a fresh counter
     // id every time a file list was backfilled.
-    db_->replace(kFiles, filesRow(hash, files));
+    return db_->replace(kFiles, filesRow(hash, files));
 }
 
 // ---------------------------------------------------------------------------
@@ -713,6 +1221,7 @@ void TorrentRepository::saveFiles(const QString& hash, const QVector<File>& file
 
 bool TorrentRepository::updateTrackerCounts(const QString& hash, int seeders, int leechers, int completed)
 {
+    WriteGuard write(this);
     const RowSlot slot = resolve(hash);
     if (!slot.taken || !slot.ours)
         return false;
@@ -724,6 +1233,7 @@ bool TorrentRepository::updateTrackerCounts(const QString& hash, int seeders, in
 
 bool TorrentRepository::updateFiles(const QString& hash, const QVector<File>& files)
 {
+    WriteGuard write(this);
     if (files.isEmpty())
         return false;
 
@@ -738,18 +1248,20 @@ bool TorrentRepository::updateFiles(const QString& hash, const QVector<File>& fi
         return false; // id collision
     const int oldCount = rows.first().value(QStringLiteral("files")).toInt();
 
-    saveFiles(hash, files); // replaces the file row for this hash
+    if (!saveFiles(hash, files))
+        return false;
 
     if (!db_->update(kTorrents, { { "files", files.size() } }, { { "id", id } }))
         return false;
 
     bumpStatistics(0, files.size() - oldCount, 0);
-    emit torrentUpdated(hash);
+    notify([this, hash] { emit torrentUpdated(hash); });
     return true;
 }
 
 bool TorrentRepository::mergeInfo(const QString& hash, const QJsonObject& info)
 {
+    WriteGuard write(this);
     // get() already refuses a collided row, so reaching here means the slot is
     // ours to write.
     const auto existing = get(hash);
@@ -764,6 +1276,7 @@ bool TorrentRepository::mergeInfo(const QString& hash, const QJsonObject& info)
 
 bool TorrentRepository::updateClassification(const QString& hash, ContentType type, ContentCategory category)
 {
+    WriteGuard write(this);
     const RowSlot slot = resolve(hash);
     if (!slot.taken || !slot.ours)
         return false;
@@ -779,6 +1292,7 @@ bool TorrentRepository::updateClassification(const QString& hash, ContentType ty
 TorrentRepository::RowIdMigrationPage TorrentRepository::migrateRowIdPage(
     const QString& table, qint64& cursor, int limit)
 {
+    WriteGuard write(this);
     RowIdMigrationPage page;
     const bool isTorrents = (table == kTorrents);
     // Where this page started. Every failure path below rewinds to it, so a
@@ -938,6 +1452,40 @@ TorrentRepository::RowIdMigrationPage TorrentRepository::migrateRowIdPage(
 // ---------------------------------------------------------------------------
 // Mapping helpers
 // ---------------------------------------------------------------------------
+
+std::optional<TorrentRepository::SearchReindexPage> TorrentRepository::reindexSearchPage(
+    const QString& table, qint64 afterId, int limit)
+{
+    WriteGuard write(this);
+    if (table != kTorrents && table != kFiles)
+        return std::nullopt;
+
+    bool ok = false;
+    const auto rows = db_->query(SelectQuery(table)
+            .whereRaw(QStringLiteral("id > %1").arg(afterId))
+            .orderBy(QStringLiteral("id"), false)
+            .limit(0, limit)
+            .build(), {}, &ok);
+    if (!ok)
+        return std::nullopt;
+    if (rows.isEmpty())
+        return SearchReindexPage{ afterId, 0 };
+
+    const auto report = db_->replaceManyConfirmed(table, rows);
+    if (!report.uncertain.isEmpty())
+        return std::nullopt;
+    // The normal bulk writer caps packet size. A pre-existing long file list
+    // can still fit as a standalone REPLACE, just as an original single add did.
+    for (const auto& row : rows) {
+        if (report.rejected.contains(row.value(QStringLiteral("id")).toLongLong()) && !db_->replace(table, row))
+            return std::nullopt;
+    }
+    // A checkpoint can survive a forced exit or later binlog recovery only
+    // after the corresponding data is on disk.
+    if (!db_->execute(QStringLiteral("FLUSH TABLE %1").arg(table)))
+        return std::nullopt;
+    return SearchReindexPage{ rows.last().value(QStringLiteral("id")).toLongLong(), rows.size() };
+}
 
 Torrent TorrentRepository::rowToTorrent(const QVariantMap& row) const
 {

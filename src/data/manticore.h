@@ -28,6 +28,7 @@ public:
 
     explicit Manticore(const QString& dataDirectory, QObject* parent = nullptr);
     ~Manticore();
+    static bool hasLiveDaemon(const QString& dataDirectory);
 
     /**
      * @brief Start the Manticore Search daemon
@@ -55,6 +56,8 @@ public:
      * @note Must call start() first
      */
     QSqlDatabase getDatabase() const;
+    // Call on the thread that used the connection, after its last SQL handle.
+    void closeCurrentThreadConnection() const;
 
     /**
      * @brief Wait for Manticore to be ready (blocking)
@@ -105,6 +108,8 @@ private slots:
     void checkConnection();
 
 private:
+    bool useRelativeSearchdPaths() const;
+    QString searchdConfigArgument(QProcess& process) const;
     bool generateConfig();
     bool createDatabaseDirectories();
     QString findSearchdPath();
