@@ -838,7 +838,7 @@ jobs:
           persist-credentials: false
 
       - name: Generate changelog for release
-        if: github.ref_name != 'v1.2.0'
+        if: github.ref_name != 'v1.2.0' && github.ref_name != 'v1.2.1'
         id: changelog
         uses: orhun/git-cliff-action@v4
         with:
@@ -848,10 +848,11 @@ jobs:
           OUTPUT: CHANGES.md
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Read v1.2.0 release notes
-        if: github.ref_name == 'v1.2.0'
+      - name: Read curated release notes
+        if: github.ref_name == 'v1.2.0' || github.ref_name == 'v1.2.1'
         run: |
-          awk '/^## \[1\.2\.0\] / { section = 1; next } /^## / { if (section) exit } section' CHANGELOG.md > CHANGES.md
+          awk -v heading="## [${GITHUB_REF_NAME#v}] " \
+            'index($0, heading) == 1 { section = 1; next } /^## / { if (section) exit } section' CHANGELOG.md > CHANGES.md
           test -s CHANGES.md
 
       - name: Download all artifacts

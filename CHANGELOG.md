@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.1] (2026-11-30)
+
+- Integrated the librats update from upstream Rats Search v2.3.7 while retaining Adv download policies, file selection and Windows UTF-8 path support.
+- Improved DHT startup and recovery by resolving bootstrap hosts in the background and reusing saved contacts. Fixed mDNS self-connections and improved peer restart handling.
+- Improved Windows IOCP handling under load and connection closure detection on kqueue platforms. Tightened validation of peer messages and Noise handshake keys.
+
 ## [1.2.0] (2026-11-26)
 
 - The advanced edition is now **Rats Search Adv**. Existing data folders and settings carry forward from v1.1.0.

@@ -19,9 +19,9 @@ Rats Search Adv 是 **Rats Search** 的分支项目。它是一款内置种子�
 
 ## 下载与使用
 
-在本分支的发布页下载 [Rats Search Adv v1.2.0](https://github.com/MikiyaKkt/rats-search-DEV/releases/tag/v1.2.0)。
+在本分支的发布页下载 [Rats Search Adv v1.2.1](https://github.com/MikiyaKkt/rats-search-DEV/releases/tag/v1.2.1)。
 
-| 平台 | v1.2.0 安装包 |
+| 平台 | v1.2.1 安装包 |
 | --- | --- |
 | Windows x64 | `*-setup.exe` 安装包或便携 `.zip`。便携包解压后运行 `RatsSearch.exe`。 |
 | Linux x64 | `.AppImage` |
@@ -37,10 +37,10 @@ Rats Search Adv 是 **Rats Search** 的分支项目。它是一款内置种子�
 
 下面的命令需要支持 C++17 的编译器、CMake 3.16 或更新版本、含 WebSockets 和 LinguistTools 的 Qt 6，以及 Ninja。发布工作流使用 Qt 6.10.1。Windows 下也可用 `build-windows.cmd` 准备工具链、构建、测试并生成便携 ZIP。[Windows 构建说明](docs/BUILD_WINDOWS.md)
 
-以下命令检出已发布的 v1.2.0 源码和对应的子模块版本。
+以下命令检出已发布的 v1.2.1 源码和对应的子模块版本。
 
 ```bash
-git clone --branch v1.2.0 --recurse-submodules https://github.com/MikiyaKkt/rats-search-DEV.git
+git clone --branch v1.2.1 --recurse-submodules https://github.com/MikiyaKkt/rats-search-DEV.git
 cd rats-search-DEV
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRATS_SEARCH_BUILD_TESTS=ON
 cmake --build build --parallel
