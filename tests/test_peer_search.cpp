@@ -41,6 +41,7 @@
 #undef signals
 #include "librats/bittorrent/client.h"
 #include "librats/dht/krpc.h"
+#include "librats/dht/persistence.h"
 #include "librats/subsystems/bittorrent.h"
 #pragma pop_macro("signals")
 #pragma pop_macro("slots")
@@ -194,12 +195,56 @@ void TestPeerSearch::magnetDiscovery()
     Application seedNode(options(seedData));
     Application clientNode(options(clientData));
     QVERIFY(seedNode.start());
-    QVERIFY(clientNode.start());
     auto* seedClient = seedNode.transport()->bittorrent()->client();
-    auto* client = clientNode.transport()->bittorrent()->client();
-    QVERIFY(seedClient && client);
+    QVERIFY(seedClient);
     const auto seedPort = seedClient->listen_port();
     QVERIFY(seedPort > 0);
+
+    const QString dhtPayload = seedData.filePath("dht-seed.txt");
+    QVERIFY(writeFile(dhtPayload, "Synthetic DHT discovery fixture"));
+    const auto dhtSeed = seedNode.engine()->createAndSeed(dhtPayload, {}, {}, {}, {});
+    QVERIFY(dhtSeed.ok);
+    const auto dhtHash = librats::bittorrent::info_hash_from_hex(dhtSeed.hash.toStdString());
+    QVERIFY(dhtHash);
+    QUdpSocket dhtResponder;
+    QVERIFY(dhtResponder.bind(QHostAddress(QHostAddress::LocalHost), 0));
+    // Seed the closest possible contact so public bootstrap replies cannot steer
+    // the lookup for this fixture away from the local responder.
+    librats::dht::NodeEntry contact(*dhtHash, {"127.0.0.1", dhtResponder.localPort()});
+    contact.record_success(1);
+    auto clientId = *dhtHash;
+    clientId.front() ^= 0x80;
+    QVERIFY(librats::dht::save_routing_table(clientData.filePath("dht_routing.json").toStdString(), clientId, {contact}));
+
+    int dhtHits = 0;
+    QObject::connect(&dhtResponder, &QUdpSocket::readyRead, &dhtResponder, [&] {
+        using librats::KrpcProtocol;
+        while (dhtResponder.hasPendingDatagrams()) {
+            const auto datagram = dhtResponder.receiveDatagram();
+            const auto bytes = datagram.data();
+            const auto query = KrpcProtocol::decode_message({bytes.begin(), bytes.end()});
+            if (!query || query->type != librats::KrpcMessageType::Query)
+                continue;
+            auto reply = KrpcProtocol::create_ping_response(query->transaction_id, *dhtHash);
+            if (query->query_type == librats::KrpcQueryType::FindNode) {
+                reply = KrpcProtocol::create_find_node_response(query->transaction_id, *dhtHash, {});
+            } else if (query->query_type == librats::KrpcQueryType::GetPeers) {
+                std::vector<librats::Address> peers;
+                if (query->info_hash == *dhtHash) {
+                    ++dhtHits;
+                    peers.emplace_back("127.0.0.1", seedPort);
+                }
+                reply = KrpcProtocol::create_get_peers_response(query->transaction_id, *dhtHash, peers, "test");
+            }
+            const auto response = KrpcProtocol::encode_message(reply);
+            dhtResponder.writeDatagram(reinterpret_cast<const char*>(response.data()), response.size(),
+                datagram.senderAddress(), datagram.senderPort());
+        }
+    });
+
+    QVERIFY(clientNode.start());
+    auto* client = clientNode.transport()->bittorrent()->client();
+    QVERIFY(client);
     const auto uri = [](const QString& hash) { return QStringLiteral("magnet:?xt=urn:btih:") + hash; };
 
     const QString trackerPayload = seedData.filePath("tracker-seed.txt");
@@ -248,45 +293,6 @@ void TestPeerSearch::magnetDiscovery()
     QVERIFY(!QFileInfo::exists(clientData.filePath("tracker-seed.txt")));
     finished.clear();
 
-    const QString dhtPayload = seedData.filePath("dht-seed.txt");
-    QVERIFY(writeFile(dhtPayload, "Synthetic DHT discovery fixture"));
-    const auto dhtSeed = seedNode.engine()->createAndSeed(dhtPayload, {}, {}, {}, {});
-    QVERIFY(dhtSeed.ok);
-    QUdpSocket dhtResponder;
-    QVERIFY(dhtResponder.bind(QHostAddress(QHostAddress::LocalHost), 0));
-    librats::NodeId responderId;
-    responderId.fill(0x37);
-    const auto dhtHash = librats::bittorrent::info_hash_from_hex(dhtSeed.hash.toStdString());
-    QVERIFY(dhtHash);
-    int dhtHits = 0;
-    QObject::connect(&dhtResponder, &QUdpSocket::readyRead, &dhtResponder, [&] {
-        using librats::KrpcProtocol;
-        while (dhtResponder.hasPendingDatagrams()) {
-            const auto datagram = dhtResponder.receiveDatagram();
-            const auto bytes = datagram.data();
-            const auto query = KrpcProtocol::decode_message({bytes.begin(), bytes.end()});
-            if (!query || query->type != librats::KrpcMessageType::Query)
-                continue;
-            auto reply = KrpcProtocol::create_ping_response(query->transaction_id, responderId);
-            if (query->query_type == librats::KrpcQueryType::FindNode) {
-                reply = KrpcProtocol::create_find_node_response(query->transaction_id, responderId, {});
-            } else if (query->query_type == librats::KrpcQueryType::GetPeers) {
-                std::vector<librats::Address> peers;
-                if (query->info_hash == *dhtHash) {
-                    ++dhtHits;
-                    peers.emplace_back("127.0.0.1", seedPort);
-                }
-                reply = KrpcProtocol::create_get_peers_response(query->transaction_id, responderId, peers, "test");
-            }
-            const auto response = KrpcProtocol::encode_message(reply);
-            dhtResponder.writeDatagram(reinterpret_cast<const char*>(response.data()), response.size(),
-                datagram.senderAddress(), datagram.senderPort());
-        }
-    });
-    auto* dht = client->get_dht_client();
-    QVERIFY(dht);
-    QVERIFY(dht->bootstrap({{"127.0.0.1", dhtResponder.localPort()}}));
-    QTRY_VERIFY_WITH_TIMEOUT(dht->get_routing_table_size() > 0, 6000);
     QVERIFY(importer.start({uri(dhtSeed.hash)}));
     QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 22000);
     QVERIFY(dhtHits > 0);

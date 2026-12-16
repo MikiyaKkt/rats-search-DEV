@@ -21,7 +21,7 @@ Rats Search Adv 是 **Rats Search** 的分支项目。它是一款内置种子�
 
 ## 下载与使用
 
-在本分支的发布页下载 [Rats Search Adv v1.3.0](https://github.com/MikiyaKkt/rats-search-DEV/releases/tag/v1.3.0-adv)。
+在本分支的发布页下载 [Rats Search Adv v1.3.0](https://github.com/MikiyaKkt/rats-search-DEV/releases/tag/v1.3.0-adv.1)。
 
 | 平台 | v1.3.0 安装包 |
 | --- | --- |
@@ -42,7 +42,7 @@ Rats Search Adv 是 **Rats Search** 的分支项目。它是一款内置种子�
 以下命令检出 v1.3.0 源码和对应的子模块版本。
 
 ```bash
-git clone --branch v1.3.0-adv --recurse-submodules https://github.com/MikiyaKkt/rats-search-DEV.git
+git clone --branch v1.3.0-adv.1 --recurse-submodules https://github.com/MikiyaKkt/rats-search-DEV.git
 cd rats-search-DEV
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRATS_SEARCH_BUILD_TESTS=ON
 cmake --build build --parallel

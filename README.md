@@ -21,7 +21,7 @@ The original repository was [DEgITx/rats-search](https://github.com/DEgITx/rats-
 
 ## Download and run
 
-Get [Rats Search Adv v1.3.0](https://github.com/MikiyaKkt/rats-search-DEV/releases/tag/v1.3.0-adv) from this fork's release page.
+Get [Rats Search Adv v1.3.0](https://github.com/MikiyaKkt/rats-search-DEV/releases/tag/v1.3.0-adv.1) from this fork's release page.
 
 | Platform | v1.3.0 package |
 | --- | --- |
@@ -42,7 +42,7 @@ Use a C++17 compiler, CMake 3.16 or newer, Qt 6 with WebSockets and LinguistTool
 The commands below check out the v1.3.0 source and its pinned submodules.
 
 ```bash
-git clone --branch v1.3.0-adv --recurse-submodules https://github.com/MikiyaKkt/rats-search-DEV.git
+git clone --branch v1.3.0-adv.1 --recurse-submodules https://github.com/MikiyaKkt/rats-search-DEV.git
 cd rats-search-DEV
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRATS_SEARCH_BUILD_TESTS=ON
 cmake --build build --parallel
