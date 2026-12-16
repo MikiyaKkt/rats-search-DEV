@@ -184,11 +184,21 @@ void FeedService::addByHash(const QString& hash)
 
 QVector<FeedItem> FeedService::getFeed(int index, int limit) const
 {
-    if (index < 0 || index >= feed_.size())
+    if (index < 0 || limit <= 0)
         return {};
-
-    const int endIndex = qMin(index + limit, feed_.size());
-    return feed_.mid(index, endIndex - index);
+    QVector<FeedItem> visible;
+    for (const auto& item : feed_) {
+        if (torrents_ && torrents_->isExcluded(item.torrent.hash))
+            continue;
+        if (index > 0) {
+            --index;
+            continue;
+        }
+        visible.append(item);
+        if (visible.size() == limit)
+            break;
+    }
+    return visible;
 }
 
 QJsonArray FeedService::toJsonArray(int index, int limit) const

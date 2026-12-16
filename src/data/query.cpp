@@ -410,21 +410,21 @@ SelectQuery& SelectQuery::orderBy(const QString& column, bool descending)
     return *this;
 }
 
-SelectQuery& SelectQuery::limit(int offset, int count)
+SelectQuery& SelectQuery::limit(qint64 offset, int count)
 {
     limitClause_ = QStringLiteral(" LIMIT %1,%2").arg(offset).arg(count);
     return *this;
 }
 
-SelectQuery& SelectQuery::withStableOrder()
+SelectQuery& SelectQuery::withStableOrder(bool ascending)
 {
     if (orderClause_.isEmpty())
         orderClause_ = QStringLiteral(" ORDER BY WEIGHT() DESC");
-    orderClause_ += QStringLiteral(", id ASC");
+    orderClause_ += ascending ? QStringLiteral(", id ASC") : QStringLiteral(", id DESC");
     return *this;
 }
 
-SelectQuery& SelectQuery::maxMatches(int count)
+SelectQuery& SelectQuery::maxMatches(qint64 count)
 {
     maxMatches_ = count;
     return *this;

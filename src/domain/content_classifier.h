@@ -28,6 +28,7 @@ public:
 
     // Convenience: classify and write the result back onto the torrent.
     static void classify(Torrent& torrent);
+    static bool resolveRemoteCategory(Torrent& torrent);
 
     // The size-weighted file-type vote in isolation (exposed for testing).
     static ContentType detectTypeFromFiles(const QVector<File>& files);

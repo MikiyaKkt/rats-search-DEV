@@ -1,128 +1,285 @@
 #include "torrentfileswidget.h"
+
 #include "app/application.h"
-#include "data/torrent_repository.h"
 #include "format.h"
 #include "services/download_service.h"
 #include "taskdownloaddialog.h"
-#include <QPushButton>
+
+#include <QAbstractItemModel>
+#include <QCoreApplication>
+#include <QHash>
+#include <QHeaderView>
 #include <QHBoxLayout>
-#include <QStyle>
+#include <QPointer>
+#include <QPushButton>
+#include <QSet>
+#include <QTreeView>
+#include <QVBoxLayout>
 #include <algorithm>
 
 using rats::domain::File;
 
+static QString fileTypeIcon(const QString& filename);
+
+namespace {
+
+struct FileNode {
+    QString name;
+    int parent = 0;
+    int file = -1;
+    int row = 0;
+    qint64 size = 0;
+    QList<int> children;
+};
+
+struct FileTree {
+    QVector<FileNode> nodes{FileNode{}};
+    qint64 size = 0;
+};
+
+std::shared_ptr<FileTree> buildTree(const QVector<File>& files, const std::atomic_bool& cancelled)
+{
+    auto tree = std::make_shared<FileTree>();
+    auto& nodes = tree->nodes;
+    nodes.reserve(files.size() + 1);
+    QHash<QPair<int, QString>, int> folders;
+    for (int fileIndex = 0; fileIndex < files.size(); ++fileIndex) {
+        if (cancelled.load(std::memory_order_relaxed))
+            return {};
+        const auto& file = files.at(fileIndex);
+        const auto parts = file.path.split(u'/', Qt::SkipEmptyParts);
+        tree->size += file.size;
+        if (parts.isEmpty())
+            continue;
+        int parent = 0;
+        for (qsizetype depth = 0; depth + 1 < parts.size(); ++depth) {
+            const auto key = qMakePair(parent, parts.at(depth));
+            auto folder = folders.constFind(key);
+            if (folder == folders.cend()) {
+                const int id = static_cast<int>(nodes.size());
+                nodes[parent].children.append(id);
+                nodes.append({parts.at(depth), parent});
+                folders.insert(key, id);
+                parent = id;
+            } else {
+                parent = folder.value();
+            }
+            nodes[parent].size += file.size;
+        }
+        nodes[parent].children.append(static_cast<int>(nodes.size()));
+        nodes.append({parts.last(), parent, fileIndex, 0, file.size});
+    }
+
+    for (auto& node : nodes) {
+        if (cancelled.load(std::memory_order_relaxed))
+            return {};
+        std::sort(node.children.begin(), node.children.end(), [&](int a, int b) {
+            const auto& left = nodes.at(a);
+            const auto& right = nodes.at(b);
+            if ((left.file < 0) != (right.file < 0))
+                return left.file < 0;
+            const int byName = left.name.compare(right.name, Qt::CaseInsensitive);
+            return byName != 0 ? byName < 0 : a < b;
+        });
+        for (int row = 0; row < node.children.size(); ++row)
+            nodes[node.children.at(row)].row = row;
+    }
+    return tree;
+}
+
+} // namespace
+
+class TorrentFileTreeModel final : public QAbstractItemModel {
+    Q_DECLARE_TR_FUNCTIONS(TorrentFilesWidget)
+
+public:
+    using QAbstractItemModel::QAbstractItemModel;
+
+    void setTree(std::shared_ptr<const FileTree> tree)
+    {
+        beginResetModel();
+        tree_ = std::move(tree);
+        visibleRows_.clear();
+        endResetModel();
+    }
+
+    QModelIndex index(int row, int column, const QModelIndex& parent = {}) const override
+    {
+        if (!hasIndex(row, column, parent))
+            return {};
+        return createIndex(row, column, static_cast<quintptr>(node(parent).children.at(row)));
+    }
+
+    QModelIndex parent(const QModelIndex& index) const override
+    {
+        if (!index.isValid())
+            return {};
+        const int id = node(index).parent;
+        return id == 0 ? QModelIndex() : createIndex(tree_->nodes.at(id).row, 0, static_cast<quintptr>(id));
+    }
+
+    int columnCount(const QModelIndex& = {}) const override { return 3; }
+
+    int rowCount(const QModelIndex& parent = {}) const override
+    {
+        if (!tree_ || parent.column() > 0)
+            return 0;
+        return visibleRows_.value(parent.internalId(), qMin(batchSize, static_cast<int>(node(parent).children.size())));
+    }
+
+    bool canFetchMore(const QModelIndex& parent) const override
+    {
+        return tree_ && parent.column() <= 0 && rowCount(parent) < node(parent).children.size();
+    }
+
+    void fetchMore(const QModelIndex& parent) override
+    {
+        if (!canFetchMore(parent))
+            return;
+        const int first = rowCount(parent);
+        const int last = qMin(first + batchSize, static_cast<int>(node(parent).children.size())) - 1;
+        beginInsertRows(parent, first, last);
+        visibleRows_.insert(parent.internalId(), last + 1);
+        endInsertRows();
+    }
+
+    QVariant data(const QModelIndex& index, int role) const override
+    {
+        if (!index.isValid())
+            return {};
+        const auto& item = node(index);
+        if (role == Qt::DisplayRole) {
+            if (index.column() == 0)
+                return (item.file < 0 ? QString::fromUtf8("📁") : fileTypeIcon(item.name)) + u' ' + item.name;
+            if (index.column() == 1)
+                return rats::ui::formatSize(item.size);
+            if (index.column() == 2 && item.file >= 0)
+                return tr("Preview");
+        }
+        if (index.column() == 0 && role == Qt::ToolTipRole)
+            return item.name;
+        if (index.column() == 0 && role == Qt::UserRole && item.file >= 0)
+            return item.file;
+        if (index.column() == 1 && role == Qt::TextAlignmentRole)
+            return int(Qt::AlignRight | Qt::AlignVCenter);
+        return {};
+    }
+
+    QVariant headerData(int section, Qt::Orientation orientation, int role) const override
+    {
+        if (orientation != Qt::Horizontal || role != Qt::DisplayRole)
+            return {};
+        switch (section) {
+        case 0: return tr("Name");
+        case 1: return tr("Size");
+        case 2: return tr("Download");
+        default: return {};
+        }
+    }
+
+private:
+    const FileNode& node(const QModelIndex& index) const
+    {
+        return tree_->nodes.at(index.internalId());
+    }
+
+    static constexpr int batchSize = 256;
+    std::shared_ptr<const FileTree> tree_;
+    QHash<quintptr, int> visibleRows_;
+};
+
 TorrentFilesWidget::TorrentFilesWidget(QWidget* parent) : QWidget(parent)
 {
+    buildPool_.setMaxThreadCount(1);
     setupUi();
 }
 
-TorrentFilesWidget::~TorrentFilesWidget() { }
+TorrentFilesWidget::~TorrentFilesWidget()
+{
+    cancelBuild();
+    buildPool_.waitForDone();
+}
 
 void TorrentFilesWidget::setupUi()
 {
     setObjectName("torrentFilesWidget");
 
-    QVBoxLayout* mainLayout = new QVBoxLayout(this);
+    auto* mainLayout = new QVBoxLayout(this);
     mainLayout->setContentsMargins(8, 4, 8, 4);
     mainLayout->setSpacing(4);
 
-    // Header with title and info
-    QHBoxLayout* headerLayout = new QHBoxLayout();
+    auto* headerLayout = new QHBoxLayout();
     headerLayout->setSpacing(12);
-
-    titleLabel_ = new QLabel(tr("📁 Files"));
+    titleLabel_ = new QLabel(tr("📁 Files"), this);
     titleLabel_->setObjectName("filesWidgetTitle");
     headerLayout->addWidget(titleLabel_);
-
-    infoLabel_ = new QLabel();
+    infoLabel_ = new QLabel(this);
     infoLabel_->setObjectName("filesWidgetInfo");
     headerLayout->addWidget(infoLabel_);
-
     headerLayout->addStretch();
-    auto* settings=new QPushButton(tr("Choose download files"),this);headerLayout->addWidget(settings);
-    connect(settings,&QPushButton::clicked,this,[this]{if(app_ && app_->downloads() && app_->downloads()->isDownloading(currentHash_)) {TaskDownloadDialog dialog(app_->downloads(),currentHash_,this);dialog.exec();}});
+    auto* settings = new QPushButton(tr("Choose download files"), this);
+    headerLayout->addWidget(settings);
+    connect(settings, &QPushButton::clicked, this, [this] {
+        if (app_ && app_->downloads() && app_->downloads()->isDownloading(currentHash_)) {
+            TaskDownloadDialog dialog(app_->downloads(), currentHash_, this);
+            dialog.exec();
+        }
+    });
     mainLayout->addLayout(headerLayout);
 
-    // File tree
-    filesTree_ = new QTreeWidget();
+    filesTree_ = new QTreeView(this);
     filesTree_->setObjectName("filesTreeBottom");
-    filesTree_->setHeaderLabels({ tr("Name"), tr("Size"), tr("Download") });
-    filesTree_->setColumnCount(3);
+    model_ = new TorrentFileTreeModel(filesTree_);
+    filesTree_->setModel(model_);
     filesTree_->setAlternatingRowColors(true);
-    filesTree_->setRootIsDecorated(true);
-    filesTree_->setItemsExpandable(true);
     filesTree_->setUniformRowHeights(true);
-
-    // Configure header
     filesTree_->header()->setStretchLastSection(false);
     filesTree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     filesTree_->header()->setSectionResizeMode(1, QHeaderView::Fixed);
     filesTree_->header()->setSectionResizeMode(2, QHeaderView::Fixed);
     filesTree_->setColumnWidth(1, 100);
     filesTree_->setColumnWidth(2, 70);
-
-
-
     mainLayout->addWidget(filesTree_, 1);
 
-    // Start hidden - will be shown when files are loaded
     clear();
 }
 
-void TorrentFilesWidget::setFiles(const QString& hash, const QString& name, const QVector<File>& files)
+void TorrentFilesWidget::setFiles(const QString& hash, const QString&, const QVector<File>& files)
 {
+    cancelBuild();
     currentHash_ = hash;
-    currentName_ = name;
     fileCount_ = files.size();
-
-    filesTree_->clear();
-
+    hasStatus_ = false;
+    model_->setTree({});
     if (files.isEmpty()) {
         infoLabel_->setText(tr("No files"));
         return;
     }
 
-    // Update header info
-    qint64 totalSize = 0;
-    for (const File& f : files) {
-        totalSize += f.size;
-    }
-    infoLabel_->setText(
-        tr("%n file(s) • %1", nullptr, static_cast<int>(files.size())).arg(rats::ui::formatSize(totalSize)));
-
-    // Block signals while populating
-    filesTree_->blockSignals(true);
-
-    // Build hierarchical tree structure
-    FileTreeNode* root = buildFileTree(files);
-
-    // Add nodes to widget
-    for (auto it = root->children.begin(); it != root->children.end(); ++it) {
-        addTreeNodeToWidget(it.value(), nullptr);
-    }
-
-    delete root;
-
-    // Expand first level for better UX
-    for (int i = 0; i < filesTree_->topLevelItemCount(); ++i) {
-        QTreeWidgetItem* item = filesTree_->topLevelItem(i);
-        item->setExpanded(true);
-    }
-
-    filesTree_->blockSignals(false);
-
+    infoLabel_->setText(tr("Preparing file list…"));
+    const auto cancellation = buildCancellation_ = std::make_shared<std::atomic_bool>(false);
+    const QPointer<TorrentFilesWidget> self(this);
+    auto* application = QCoreApplication::instance();
+    buildPool_.start([self, application, cancellation, files] {
+        auto tree = buildTree(files, *cancellation);
+        if (!tree)
+            return;
+        QMetaObject::invokeMethod(application, [self, cancellation, tree = std::move(tree)] {
+            if (!self || self->buildCancellation_ != cancellation)
+                return;
+            self->model_->setTree(tree);
+            if (!self->hasStatus_)
+                self->infoLabel_->setText(self->tr("%n file(s) • %1", nullptr, self->fileCount_).arg(rats::ui::formatSize(tree->size)));
+            if (self->model_->rowCount() == 1)
+                self->filesTree_->expand(self->model_->index(0, 0));
+        }, Qt::QueuedConnection);
+    });
     show();
 }
 
 void TorrentFilesWidget::setTorrent(const rats::domain::Torrent& torrent)
 {
-    QVector<File> files = torrent.fileList;
-    if ((files.isEmpty() || files.size() < torrent.files) && app_ && app_->torrents()) {
-        const auto stored = app_->torrents()->filesOf(torrent.hash);
-        if (stored.size() >= files.size())
-            files = stored;
-    }
-    setFiles(torrent.hash, torrent.name, files);
+    setFiles(torrent.hash, torrent.name, torrent.fileList);
 }
 
 bool TorrentFilesWidget::hasFiles() const
@@ -130,110 +287,32 @@ bool TorrentFilesWidget::hasFiles() const
     return fileCount_ > 0;
 }
 
+void TorrentFilesWidget::setStatus(const QString& text)
+{
+    hasStatus_ = true;
+    infoLabel_->setText(text);
+}
+
 void TorrentFilesWidget::clear()
 {
+    cancelBuild();
     fileCount_ = 0;
     currentHash_.clear();
-    currentName_.clear();
-    filesTree_->clear();
+    hasStatus_ = false;
+    model_->setTree({});
     infoLabel_->setText(tr("Select a torrent to view files"));
 }
 
-TorrentFilesWidget::FileTreeNode* TorrentFilesWidget::buildFileTree(const QVector<File>& files)
+void TorrentFilesWidget::cancelBuild()
 {
-    FileTreeNode* root = new FileTreeNode();
-    root->name = "";
-    root->size = 0;
-
-    for (int i = 0; i < files.size(); ++i) {
-        const QString path = files.at(i).path;
-        const qint64 size = files.at(i).size;
-
-        // Split path into parts
-        QStringList pathParts = path.split('/', Qt::SkipEmptyParts);
-
-        FileTreeNode* current = root;
-        for (int j = 0; j < pathParts.size(); ++j) {
-            const QString& part = pathParts[j];
-            bool isLastPart = (j == pathParts.size() - 1);
-
-            if (!current->children.contains(part)) {
-                FileTreeNode* newNode = new FileTreeNode();
-                newNode->name = part;
-                newNode->size = 0;
-                newNode->isFile = isLastPart;
-                newNode->fileIndex = isLastPart ? i : -1;
-                current->children[part] = newNode;
-            }
-
-            current = current->children[part];
-            current->size += size;
-        }
-
-        root->size += size;
+    if (buildCancellation_) {
+        buildCancellation_->store(true, std::memory_order_relaxed);
+        buildCancellation_.reset();
     }
-
-    return root;
+    buildPool_.clear();
 }
 
-void TorrentFilesWidget::addTreeNodeToWidget(FileTreeNode* node, QTreeWidgetItem* parent)
-{
-    QTreeWidgetItem* item = new QTreeWidgetItem();
-
-    // Set name with icon
-    QString icon = node->isFile ? getFileTypeIcon(node->name) : "📁";
-    item->setText(0, icon + " " + node->name);
-    item->setToolTip(0, node->name);
-
-    // Set size
-    item->setText(1, rats::ui::formatSize(node->size));
-    item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
-
-    // Set checkbox for files
-    if (node->isFile) {
-        // Browsing never changes an active download. Edit through the explicit
-        // versioned confirmation dialog so sorted tree rows cannot alter indices.
-        item->setText(2,tr("Preview"));
-        item->setData(0, Qt::UserRole, node->fileIndex);
-    } else {
-        item->setFlags(item->flags() & ~Qt::ItemIsUserCheckable);
-    }
-
-    // Add to tree
-    if (parent) {
-        parent->addChild(item);
-    } else {
-        filesTree_->addTopLevelItem(item);
-    }
-
-    // Separate folders and files for sorting
-    QList<FileTreeNode*> folders;
-    QList<FileTreeNode*> fileNodes;
-
-    for (auto it = node->children.begin(); it != node->children.end(); ++it) {
-        if (it.value()->isFile) {
-            fileNodes.append(it.value());
-        } else {
-            folders.append(it.value());
-        }
-    }
-
-    // Sort by name
-    std::sort(folders.begin(), folders.end(),
-        [](FileTreeNode* a, FileTreeNode* b) { return a->name.toLower() < b->name.toLower(); });
-    std::sort(fileNodes.begin(), fileNodes.end(),
-        [](FileTreeNode* a, FileTreeNode* b) { return a->name.toLower() < b->name.toLower(); });
-
-    // Add folders first, then files
-    for (FileTreeNode* folder : folders) {
-        addTreeNodeToWidget(folder, item);
-    }
-    for (FileTreeNode* file : fileNodes) {
-        addTreeNodeToWidget(file, item);
-    }
-}
-
-QString TorrentFilesWidget::getFileTypeIcon(const QString& filename) const
+static QString fileTypeIcon(const QString& filename)
 {
     QString ext = filename.section('.', -1).toLower();
 

@@ -31,9 +31,11 @@ public:
     struct Info {
         bool valid = false;
         qint64 torrents = 0; // rows the snapshot contains
+        qint64 sourceTorrents = 0; // unfiltered index cardinality when export began
         qint64 bytes = 0; // size of the dump on disk
         QDateTime created;
         QString fileName; // e.g. "snapshot-7.ratsdb"
+        QString exclusionFingerprint;
     };
 
     struct Policy {
@@ -97,7 +99,7 @@ public:
     bool isFresh(qint64 torrents) const;
 
     // Promote the temporary file to a new live snapshot and record its metadata.
-    bool commit(qint64 torrents, QString* error = nullptr);
+    bool commit(qint64 torrents, QString* error = nullptr, const QString& exclusionFingerprint = {}, qint64 sourceTorrents = -1);
 
     // Drop the snapshot and its metadata (used when the file turns out to be
     // unreadable, and by an explicit rebuild).

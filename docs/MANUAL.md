@@ -2,7 +2,7 @@
 
 ## Quick Start (Qt 2.0)
 
-1. **Download** the latest release from [GitHub Releases](https://github.com/DEgITx/rats-search/releases)
+1. **Download** Rats Search Adv from [the fork's releases](https://github.com/MikiyaKkt/rats-search-DEV/releases)
 2. **Run** the application — it will automatically start indexing torrents from the DHT network
 3. **Search** for torrents using the search bar
 4. **Configure** ports and settings via File → Settings
@@ -33,6 +33,62 @@ The first start after upgrading an older index may show search-index rebuilding
 progress. If the app is interrupted, the next start resumes from the last saved
 batch.
 
+### Importing torrents
+
+Open **File → Import .torrent files** to select one or more `.torrent` files,
+or **File → Import a .torrent folder** to scan a folder. Folder scans cover
+the selected directory by default. Enable **Include subfolders** to recurse.
+You can also drop `.torrent` files or folders onto the main window. **Also add
+to Favorites** is selected by default for file imports.
+
+For magnets, open **File → Import magnet links** and paste one link per line.
+BitTorrent v1 hashes can be supplied in hexadecimal or Base32 within a magnet.
+Magnet imports fetch metadata and add it to the library. The dialog reports each
+item's outcome and can retry failed magnets. Select **Also add to Favorites**
+to bookmark the imported torrents. Both import types use the current indexing
+filters.
+
+### Browsing the torrent library
+
+Open **Torrent Library** to browse locally indexed torrents without entering a
+search query. Filter by content type, select a row for its details and file
+list, and use **Previous** or **Next** to move between pages. The total reflects
+the selected type, content mode and local exclusions. **Refresh** reloads the
+first page.
+
+Enter a page number and press Enter, or use the page field's arrows to jump.
+Click **Name**, **Size**, **Seeders**, **Leechers** or **Date** to sort the
+entire filtered library. Click the same header again to reverse the order.
+Changing the sort returns to page one. Date sorts by when the torrent was added.
+
+Use **Items per page** for the 25, 50 and 100 presets, or enter a custom value
+from 1 to 500 under **File → Settings → General → Torrent library items per
+page**. The setting is saved for this profile. To refresh an indexed torrent's metadata,
+right-click its row and choose **Re-fetch metadata**. This retrieves the name
+and file list from BitTorrent metadata and updates the library without
+downloading the payload.
+
+### Excluding and restoring torrents
+
+Select one or more rows in **Torrent Library** or the search results, then use
+**Exclude selected torrents** in the context menu. Exclusions apply to the
+current profile by info hash. Excluded entries stay hidden across restarts,
+including when a peer returns the same torrent. Existing downloaded files
+remain on disk. To restore entries, open **File → Settings → General → Manage
+excluded torrents**, select the entries and choose **Restore selected**.
+
+### Adult content modes
+
+On first run and after upgrading from v1.2.1, desktop search and the library
+start with adult content hidden. Click the icon on the left of the search bar
+five times within three seconds to reveal the mode selector. The fifth click
+keeps the current mode. Select **Hide adult content**, **All content** or
+**Adult content only** to change it. The app remembers the selected mode and
+the unlocked state across restarts. Each mode also applies to the displayed
+details and file list. Local exclusions apply in all modes.
+
+API clients can request their own mode using `adultMode`. [API reference](API.md#search)
+
 ### Organizing and exporting Favorites
 
 Use Ctrl (Command on macOS) or Shift to select several search results, then use
@@ -55,18 +111,21 @@ list is unavailable locally, Excel marks it as unavailable and JSON stores
 
 ### Moving the data directory
 
-Open **Settings → Storage → Data Directory**, choose an empty destination,
-leave **Migrate current data on restart** checked and save. Exit the app and
-start it again. At startup it copies the
-database, database journal, favorites, settings and other persistent profile
-data. Once the database opens at the destination, the app saves its new
-location. The original data remains available as a backup. Downloaded files
-stay at their configured save paths. Existing logs and caches stay in the
-source directory. The bundled application logger may not produce
-`rats-search.log` under a Unicode Windows path.
-If you cancel the copy or the copy fails, the original directory stays active.
-If the copied database fails to open, the following launch uses the original
-directory. Clear the checkbox to switch directly to another existing profile.
+Open **Settings → Storage → Data Directory**, choose an empty destination
+and click **Pause indexing and migrate now**. The application pauses indexing
+and downloads, closes the database, and copies the database, journal, favorites,
+settings and other persistent profile data. After opening the copied database,
+it switches to the new directory and brings its services back up in the same
+process. The original data remains available as a backup. Downloaded files stay
+at their configured save paths.
+
+To move the data at your next launch, select **Migrate current data on restart**
+and save. Clear the checkbox to switch directly to another existing profile.
+Cancelling the copy or encountering a migration error returns the application to
+the original directory. A busy database leaves the migration request available
+for retry. Existing logs and caches stay in the source directory. The bundled
+database on Windows requires a destination path that its system code page can
+represent. A path using ASCII letters and digits works across Windows locales.
 
 ### Crawler concurrency
 

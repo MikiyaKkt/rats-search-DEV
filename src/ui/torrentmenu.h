@@ -21,7 +21,8 @@ using NotifyFn = std::function<void(const QString& message)>;
 // details) afterwards, usually behind a separator.
 //
 // `context` owns the connections, so the actions stop firing once it dies.
-void addTorrentActions(QMenu* menu, QObject* context, const rats::domain::Torrent& torrent, NotifyFn notify = {});
+void addTorrentActions(QMenu* menu, QObject* context, const rats::domain::Torrent& torrent, NotifyFn notify = {},
+    std::function<bool()> isVisible = {});
 
 } // namespace ui
 } // namespace rats

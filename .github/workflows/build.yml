@@ -166,15 +166,17 @@ jobs:
         id: version
         shell: powershell
         run: |
-          if ("${{ github.ref }}" -match "refs/tags/(.+)") {
+          if ($env:GITHUB_REF -match '^refs/tags/(.+)$') {
             $baseVersion = (Get-Content VERSION -Raw).Trim()
-            if ($matches[1] -ne "v$baseVersion") { throw "Release tag must match VERSION (v$baseVersion)" }
+            if ($matches[1] -cnotin @("v$baseVersion", "v$baseVersion-adv")) {
+              throw "Release tag must match VERSION (v$baseVersion or v$baseVersion-adv)"
+            }
             $version = "v$baseVersion"
           } else {
             $baseVersion = (Get-Content VERSION -Raw).Trim()
             $version = "v$baseVersion-dev-${{ github.sha }}".Substring(0, "v$baseVersion-dev-".Length + 7)
           }
-          echo "VERSION=$version" >> $env:GITHUB_OUTPUT
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "VERSION=$version`n")
           Write-Host "Version: $version"
 
       - name: Create deployment package
@@ -336,9 +338,9 @@ jobs:
       - name: Get version
         id: version
         run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             BASE_VERSION="$(tr -d '\r\n' < VERSION)"
-            [[ "${{ github.ref_name }}" == "v${BASE_VERSION}" ]] || { echo "Release tag must match VERSION (v${BASE_VERSION})"; exit 1; }
+            [[ "${GITHUB_REF_NAME%-adv}" == "v${BASE_VERSION}" ]] || { echo "Release tag must match VERSION (v${BASE_VERSION} or v${BASE_VERSION}-adv)"; exit 1; }
             VERSION="v${BASE_VERSION}"
           else
             VERSION="v$(tr -d '\r\n' < VERSION)-dev-$(echo ${{ github.sha }} | cut -c1-7)"
@@ -489,9 +491,9 @@ jobs:
       - name: Get version
         id: version
         run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             BASE_VERSION="$(tr -d '\r\n' < VERSION)"
-            [[ "${{ github.ref_name }}" == "v${BASE_VERSION}" ]] || { echo "Release tag must match VERSION (v${BASE_VERSION})"; exit 1; }
+            [[ "${GITHUB_REF_NAME%-adv}" == "v${BASE_VERSION}" ]] || { echo "Release tag must match VERSION (v${BASE_VERSION} or v${BASE_VERSION}-adv)"; exit 1; }
             VERSION="v${BASE_VERSION}"
           else
             VERSION="v$(tr -d '\r\n' < VERSION)-dev-$(echo ${{ github.sha }} | cut -c1-7)"
@@ -617,9 +619,9 @@ jobs:
       - name: Get version
         id: version
         run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             BASE_VERSION="$(tr -d '\r\n' < VERSION)"
-            [[ "${{ github.ref_name }}" == "v${BASE_VERSION}" ]] || { echo "Release tag must match VERSION (v${BASE_VERSION})"; exit 1; }
+            [[ "${GITHUB_REF_NAME%-adv}" == "v${BASE_VERSION}" ]] || { echo "Release tag must match VERSION (v${BASE_VERSION} or v${BASE_VERSION}-adv)"; exit 1; }
             VERSION="v${BASE_VERSION}"
           else
             VERSION="v$(tr -d '\r\n' < VERSION)-dev-$(echo ${{ github.sha }} | cut -c1-7)"
@@ -838,7 +840,7 @@ jobs:
           persist-credentials: false
 
       - name: Generate changelog for release
-        if: github.ref_name != 'v1.2.0' && github.ref_name != 'v1.2.1'
+        if: github.ref_name != 'v1.2.0' && github.ref_name != 'v1.2.1' && !endsWith(github.ref_name, '-adv')
         id: changelog
         uses: orhun/git-cliff-action@v4
         with:
@@ -849,9 +851,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Read curated release notes
-        if: github.ref_name == 'v1.2.0' || github.ref_name == 'v1.2.1'
+        if: github.ref_name == 'v1.2.0' || github.ref_name == 'v1.2.1' || endsWith(github.ref_name, '-adv')
         run: |
-          awk -v heading="## [${GITHUB_REF_NAME#v}] " \
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v heading="## [${VERSION%-adv}] " \
             'index($0, heading) == 1 { section = 1; next } /^## / { if (section) exit } section' CHANGELOG.md > CHANGES.md
           test -s CHANGES.md
 

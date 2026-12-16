@@ -20,6 +20,10 @@ delivered stable and S0–S3 ZIPs. It fixes remembered task settings, startup pr
 selection-change latency and download-settings localization.
 See [fix1 validation](DOWNLOAD_S3_FIX1_REPORT.md).
 Set `-PackageSuffix <name>` to label another local package.
+Pass `-Release` to name the ZIP and checksum after the numeric `VERSION` file.
+For v1.3.0 this produces `dist/RatsSearch-Windows-x64-Adv-v1.3.0.zip` and its
+`.sha256` file. The ZIP contains `build-info.json` with the source revision and
+working-tree status.
 Default builds also run the focused librats regression suite, using pinned
 GoogleTest v1.17.0 sources cached in `.tools/googletest-1.17.0`.
 

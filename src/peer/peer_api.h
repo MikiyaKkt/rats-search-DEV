@@ -8,6 +8,7 @@
 #include <QObject>
 #include <QSet>
 #include <QString>
+#include <optional>
 
 namespace rats::app {
 class Application;
@@ -45,7 +46,8 @@ public:
     // remoteTorrentReceived and cloned through the single insertion path. This is
     // how a remote-only search hit (whose files are never sent with the hit) gets
     // its file list fetched and stored on demand.
-    void requestTorrent(const QString& peerId, const QString& hash, bool includeFiles = true);
+    void requestTorrent(const QString& peerId, const QString& hash, bool includeFiles = true,
+        const QString& classificationSearchId = {});
     void requestSearch(const QString& searchId, const service::SearchService::Request& request);
 
 signals:
@@ -94,7 +96,18 @@ private:
 
     app::Application* app_;
     QString activeSearchId_;
+    QString activeSearchHash_;
+    domain::AdultContentMode activeAdultMode_ = domain::AdultContentMode::All;
     QSet<QString> versionedSearchPeers_;
+    struct DeferredSearchHit {
+        QJsonObject title;
+        QJsonObject files;
+        bool expectsSearchId = false;
+        bool completed = false;
+        std::optional<domain::ContentCategory> category;
+    };
+    QHash<QPair<QString, QString>, DeferredSearchHit> deferredSearchHits_;
+    int classificationBudget_ = 0;
     QThreadPool indexPool_;
     std::shared_ptr<std::atomic_bool> indexCancellation_;
     qsizetype pendingIndexJobs_ = 0;

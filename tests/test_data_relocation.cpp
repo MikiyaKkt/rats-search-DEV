@@ -1,7 +1,9 @@
 #include "app/data_relocation.h"
+#include "data/manticore.h"
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 
@@ -12,6 +14,10 @@ class TestDataRelocation : public QObject {
 private slots:
     void wholeProfileAndRetry();
     void rejectsNonemptyAndCancels();
+#ifdef Q_OS_WIN
+    void stalePidOfAnotherProcessIsNotADaemon();
+    void rejectsDestinationOutsideWindowsCodePage();
+#endif
 };
 
 static bool write(const QString& path, const QByteArray& data)
@@ -30,13 +36,18 @@ void TestDataRelocation::wholeProfileAndRetry()
 {
     QTemporaryDir directory;
     const auto source = directory.filePath("old");
-    const auto target = directory.filePath(QStringLiteral("\u65b0 database"));
+    auto target = directory.filePath(QStringLiteral("\u65b0 database"));
+#ifdef Q_OS_WIN
+    if (QString::fromLocal8Bit(target.toLocal8Bit()) != target)
+        target = directory.filePath(QStringLiteral("new database"));
+#endif
     QVERIFY(QDir().mkpath(QDir(source).filePath("database/sub")));
     QVERIFY(QDir().mkpath(target));
     const QByteArray bytes(3 * 1024 * 1024 + 2, 'd');
     QVERIFY(write(QDir(source).filePath("database/sub/table.ram"), bytes));
     QVERIFY(write(QDir(source).filePath("binlog.meta"), "journal"));
     QVERIFY(write(QDir(source).filePath("favorites.json"), "favorites"));
+    QVERIFY(write(QDir(source).filePath("excluded-torrents.txt"), "abcdef0123456789abcdef0123456789abcdef01\n"));
     QVERIFY(write(QDir(source).filePath("sphinx.conf"), "old absolute paths"));
     QVERIFY(write(QDir(source).filePath("rats-search.log"), "generated"));
     QVERIFY(relocation::schedule(source, target).isEmpty());
@@ -48,6 +59,7 @@ void TestDataRelocation::wholeProfileAndRetry()
     QCOMPARE(read(QDir(target).filePath("database/sub/table.ram")), bytes);
     QCOMPARE(read(QDir(target).filePath("binlog.meta")), QByteArray("journal"));
     QCOMPARE(read(QDir(target).filePath("favorites.json")), QByteArray("favorites"));
+    QCOMPARE(read(QDir(target).filePath("excluded-torrents.txt")), QByteArray("abcdef0123456789abcdef0123456789abcdef01\n"));
     QVERIFY(!QFile::exists(QDir(target).filePath("sphinx.conf")));
     QVERIFY(!QFile::exists(QDir(target).filePath("rats-search.log")));
     QCOMPARE(read(QDir(source).filePath("database/sub/table.ram")), bytes);
@@ -79,6 +91,30 @@ void TestDataRelocation::rejectsNonemptyAndCancels()
     QCOMPARE(read(QDir(source).filePath("database/table")), QByteArray("source"));
     QVERIFY(relocation::clear(source).isEmpty());
 }
+
+#ifdef Q_OS_WIN
+void TestDataRelocation::stalePidOfAnotherProcessIsNotADaemon()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QVERIFY(write(directory.filePath("searchd.pid"), QByteArray::number(QCoreApplication::applicationPid())));
+    QVERIFY(!rats::data::Manticore::hasLiveDaemon(directory.path()));
+}
+
+void TestDataRelocation::rejectsDestinationOutsideWindowsCodePage()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto source = directory.filePath("source");
+    QVERIFY(QDir().mkpath(source));
+    const auto target = directory.filePath(QStringLiteral("target-\U0001F985"));
+    if (QString::fromLocal8Bit(target.toLocal8Bit()) == target)
+        QSKIP("The system code page represents the fixture path.");
+    QVERIFY(!relocation::schedule(source, target).isEmpty());
+    QVERIFY(relocation::pending(source).token.isEmpty());
+    QVERIFY(!QFileInfo::exists(target));
+}
+#endif
 
 QTEST_GUILESS_MAIN(TestDataRelocation)
 #include "test_data_relocation.moc"

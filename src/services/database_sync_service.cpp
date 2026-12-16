@@ -136,6 +136,19 @@ DatabaseSyncService::DatabaseSyncService(data::TorrentRepository* repository, In
     sweepTransferDirectory();
     snapshot_.load();
 
+    if (repository_) {
+        connect(repository_, &data::TorrentRepository::exclusionsChanged, this, [this] {
+            if (snapshotJob_)
+                snapshotJob_->cancel.cancel();
+            for (const auto& peerId : serves_.keys()) {
+                const auto serve = serves_.value(peerId);
+                if (serve.waitingForSnapshot)
+                    refuse(peerId, serve.sessionId, QStringLiteral("database visibility changed"));
+                dropServe(peerId, false, QStringLiteral("database visibility changed"));
+            }
+        });
+    }
+
     if (transport_) {
         connect(transport_, &net::P2PTransport::fileOffered, this, &DatabaseSyncService::onFileOffered);
         connect(transport_, &net::P2PTransport::fileTransferProgress, this, &DatabaseSyncService::onTransferProgress);
@@ -206,7 +219,8 @@ QJsonObject DatabaseSyncService::statusJson() const
     snapObj["bytes"] = static_cast<double>(info.bytes);
     if (info.created.isValid())
         snapObj["created"] = info.created.toString(Qt::ISODate);
-    snapObj["fresh"] = repository_ && snapshot_.isFresh(repository_->statistics().torrents);
+    snapObj["fresh"] = repository_ && info.exclusionFingerprint == repository_->exclusionFingerprint()
+        && snapshot_.isFresh(repository_->statistics().torrents);
     obj["snapshot"] = snapObj;
 
     obj["sharing"] = sharingEnabled_;
@@ -804,7 +818,9 @@ void DatabaseSyncService::handlePeerRequest(const QString& peerId, const QJsonOb
     // peer-supplied name from naming anything but a dump of ours.
     const QString wanted = data["have"].toObject()["snapshot"].toString();
     const QString wantedPath = wanted.isEmpty() ? QString() : snapshot_.pathForGeneration(wanted);
-    if (!wantedPath.isEmpty()) {
+    const QString fingerprint = repository_->exclusionFingerprint();
+    const bool liveMatches = snapshot_.info().exclusionFingerprint == fingerprint;
+    if (!wantedPath.isEmpty() && (fingerprint.isEmpty() || (liveMatches && wantedPath == snapshot_.path()))) {
         serve.file = wantedPath;
         serves_.insert(peerId, serve);
         qInfo() << "[DatabaseSync]" << peerId.left(8) << "is continuing" << wanted;
@@ -812,7 +828,7 @@ void DatabaseSyncService::handlePeerRequest(const QString& peerId, const QJsonOb
         return;
     }
 
-    if (snapshot_.isFresh(torrents)) {
+    if (liveMatches && snapshot_.isFresh(torrents)) {
         serves_.insert(peerId, serve);
         offerSnapshot(serves_[peerId]);
         return;
@@ -859,7 +875,10 @@ void DatabaseSyncService::offerSnapshot(Serve& serve)
     // serve.file is already set when the peer asked to continue a generation of
     // its choosing; otherwise it gets the live one.
     const QString file = serve.file.isEmpty() ? snapshot_.path() : serve.file;
-    if (file.isEmpty()) {
+    const auto fingerprint = repository_->exclusionFingerprint();
+    const bool permitted = fingerprint.isEmpty()
+        || (file == snapshot_.path() && snapshot_.info().exclusionFingerprint == fingerprint);
+    if (file.isEmpty() || !permitted) {
         refuse(serve.peerId, serve.sessionId, QStringLiteral("no snapshot to serve"), 300);
         dropServe(serve.peerId, false, QStringLiteral("no snapshot to serve"));
         return;
@@ -912,6 +931,8 @@ bool DatabaseSyncService::ensureSnapshotJob()
     auto job = std::make_shared<SnapshotJob>();
     job->id = ++nextSnapshotJobId_;
     job->total = torrents;
+    job->exclusionRevision = repository_->exclusionRevision();
+    job->exclusionFingerprint = repository_->exclusionFingerprint();
     snapshotJob_ = job;
     job->worker = QtConcurrent::run([this, job]() { const auto connection = qScopeGuard([this] { repository_->closeCurrentThreadConnection(); }); runSnapshot(job); });
     publishServe();
@@ -966,7 +987,7 @@ void DatabaseSyncService::runSnapshot(const SnapshotPtr& job)
                 return;
             lastPublish = now;
             QMetaObject::invokeMethod(this, [this]() { publishServe(); }, Qt::QueuedConnection);
-        });
+        }, /*visibleOnly*/ true);
 
     QMetaObject::invokeMethod(
         this, [this, job, result]() { onSnapshotFinished(job, result.ok, result.torrents, result.error); },
@@ -985,8 +1006,9 @@ void DatabaseSyncService::onSnapshotFinished(const SnapshotPtr& job, bool ok, qi
     snapshotJob_.reset();
 
     QString commitError;
+    ok = ok && !job->cancel.cancelled() && job->exclusionRevision == repository_->exclusionRevision();
     if (ok)
-        ok = snapshot_.commit(torrents, &commitError);
+        ok = snapshot_.commit(torrents, &commitError, job->exclusionFingerprint, job->total);
     else
         QFile::remove(snapshot_.temporaryPath());
 

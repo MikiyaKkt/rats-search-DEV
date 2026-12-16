@@ -124,6 +124,16 @@ void ActivityWidget::setApplication(rats::app::Application* app)
         if (auto* indexing = app_->indexing()) {
             connect(indexing, &rats::service::IndexingService::torrentIndexed, this, &ActivityWidget::onNewTorrent);
         }
+        connect(app_->torrents(), &rats::data::TorrentRepository::exclusionsChanged, this, [this] {
+            displayQueue_.removeIf([this](const auto& torrent) {
+                if (!app_->torrents()->isExcluded(torrent.hash))
+                    return false;
+                queuedByHash_.remove(torrent.hash);
+                return true;
+            });
+            loadRecentTorrents();
+            updateQueueCounter();
+        });
 
         // Load initial recent torrents
         loadRecentTorrents();
@@ -166,7 +176,8 @@ void ActivityWidget::onNewTorrent(const rats::domain::Torrent& torrent)
     const QString hash = torrent.hash;
 
     // Check if we already have this torrent in queue or display
-    if (queuedByHash_.contains(hash) || displayedTorrents_.contains(hash)) {
+    if (queuedByHash_.contains(hash) || displayedTorrents_.contains(hash)
+        || (app_ && app_->torrents()->isExcluded(hash))) {
         return;
     }
 
@@ -213,7 +224,7 @@ void ActivityWidget::displayNextTorrent()
 void ActivityWidget::addTorrentToDisplay(const rats::domain::Torrent& torrent)
 {
     // Skip if already displayed
-    if (displayedTorrents_.contains(torrent.hash)) {
+    if (displayedTorrents_.contains(torrent.hash) || (app_ && app_->torrents()->isExcluded(torrent.hash))) {
         return;
     }
 

@@ -17,6 +17,7 @@
 
 #include <QApplication>
 #include <QDialogButtonBox>
+#include "torrentlibrarywidget.h"
 #include <QDir>
 #include <QEvent>
 #include <QFileDialog>
@@ -220,6 +221,9 @@ QWidget* SettingsDialog::createGeneralTab()
         tr("Store recent search queries and offer them in the search field. Turning this off stops new queries from "
            "being recorded; already stored ones are kept until you clear them."));
     searchLayout->addRow(searchHistoryCheck_);
+    libraryPageSizeSpin_ = new QSpinBox;
+    libraryPageSizeSpin_->setRange(1, rats::app::ConfigStore::kMaximumLibraryPageSize);
+    searchLayout->addRow(tr("Torrent library items per page"), libraryPageSizeSpin_);
 
     clearSearchHistoryButton_ = new QPushButton(tr("Clear search history"));
     // Neutral, like the other in-place actions on this page: the accent is for
@@ -234,6 +238,14 @@ QWidget* SettingsDialog::createGeneralTab()
         updateSearchHistoryButton();
     });
     searchLayout->addRow(clearSearchHistoryButton_);
+
+    auto* manageExclusions = new QPushButton(tr("Manage excluded torrents..."), searchGroup);
+    manageExclusions->setObjectName("secondaryButton");
+    connect(manageExclusions, &QPushButton::clicked, this, [this] {
+        if (app_)
+            TorrentLibraryWidget::manageExclusions(this, app_->torrents());
+    });
+    searchLayout->addRow(manageExclusions);
 
     tabLayout->addWidget(searchGroup);
 
@@ -584,10 +596,18 @@ QWidget* SettingsDialog::createStorageTab()
     migrateDataCheck_ = new QCheckBox(tr("Migrate current data on restart"));
     migrateDataCheck_->setChecked(true);
     dbLayout->addRow(migrateDataCheck_);
+    auto* migrateNow = new QPushButton(tr("Pause indexing and migrate now"), dbGroup);
+    migrateNow->setObjectName("secondaryButton");
+    connect(migrateNow, &QPushButton::clicked, this, [this] { applySettings(true); });
+    dbLayout->addRow(migrateNow);
     QLabel* dataPathHint = new QLabel(tr("Migration requires an empty destination and keeps the original files as a backup."));
     dataPathHint->setObjectName("hintLabel");
     dataPathHint->setWordWrap(true);
     dbLayout->addRow(dataPathHint);
+    auto* liveHint = new QLabel(tr("Indexing and downloads pause during migration."), dbGroup);
+    liveHint->setObjectName("hintLabel");
+    liveHint->setWordWrap(true);
+    dbLayout->addRow(liveHint);
 
     tabLayout->addWidget(dbGroup);
 
@@ -708,6 +728,7 @@ void SettingsDialog::loadSettings()
     confirmExitCheck_->setChecked(config_->confirmExit());
     checkUpdatesCheck_->setChecked(config_->checkUpdatesOnStartup());
     searchHistoryCheck_->setChecked(config_->searchHistoryEnabled());
+    libraryPageSizeSpin_->setValue(config_->libraryPageSize());
     updateSearchHistoryButton();
 
     // Network
@@ -763,10 +784,10 @@ void SettingsDialog::loadSettings()
     migrateDataCheck_->setChecked(!pendingPath.isEmpty() || displayed == dataDirectory_);
 }
 
-void SettingsDialog::saveSettings()
+bool SettingsDialog::saveSettings()
 {
     if (!app_ || !app_->config())
-        return;
+        return false;
     auto* config_ = app_->config();
 
     // Track what changed for restart notification
@@ -786,6 +807,8 @@ void SettingsDialog::saveSettings()
     config_->setConfirmExit(confirmExitCheck_->isChecked());
     config_->setCheckUpdatesOnStartup(checkUpdatesCheck_->isChecked());
     config_->setSearchHistoryEnabled(searchHistoryCheck_->isChecked());
+    if (!config_->setLibraryPageSize(libraryPageSizeSpin_->value()))
+        QMessageBox::warning(this, tr("Settings"), tr("Could not save the torrent library page size."));
 
     // Autostart lives in the OS (registry / .desktop / launch agent), which is its
     // only source of truth — loadSettings() reads it back from AutoStartManager.
@@ -839,7 +862,7 @@ void SettingsDialog::saveSettings()
         || !rats::app::relocation::pending(dataDirectory_).destination.isEmpty();
 
     // Save config to file
-    config_->save();
+    return config_->save();
 }
 
 QString SettingsDialog::selectedContentTypes() const
@@ -920,12 +943,21 @@ void SettingsDialog::onBrowseDataPath()
 
 void SettingsDialog::onAccepted()
 {
+    applySettings(false);
+}
+
+void SettingsDialog::applySettings(bool migrateNow)
+{
     namespace relocation = rats::app::relocation;
     const QString entered = dataPathEdit_->text().trimmed();
     const QString previous = relocation::pending(dataDirectory_).destination;
     const bool stay = entered.isEmpty() || QDir::cleanPath(entered) == QDir::cleanPath(dataDirectory_)
         || (QFileInfo(entered).exists() && QFileInfo(entered).canonicalFilePath() == QFileInfo(dataDirectory_).canonicalFilePath());
-    const bool migrate = !stay && migrateDataCheck_->isChecked();
+    if (migrateNow && stay) {
+        QMessageBox::warning(this, tr("Data Directory"), tr("Choose a different data directory to migrate."));
+        return;
+    }
+    const bool migrate = !stay && (migrateNow || migrateDataCheck_->isChecked());
     if (migrate && entered != previous) {
         const auto error = relocation::validate(dataDirectory_, entered);
         if (!error.isEmpty()) {
@@ -944,11 +976,15 @@ void SettingsDialog::onAccepted()
         QMessageBox::warning(this,tr("Download settings"),result.error.message); return;
     }
     downloadPolicyRevision_ = result.revision;
+    if (!saveSettings()) {
+        QMessageBox::warning(this, tr("Settings"), tr("Could not save settings."));
+        return;
+    }
     auto error = migrate && entered != previous ? relocation::schedule(dataDirectory_, entered)
         : (migrate ? QString() : relocation::clear(dataDirectory_));
-    if (error.isEmpty() && !migrate && !entered.isEmpty()) {
+    if (error.isEmpty() && !migrate && !stay) {
         QSettings settings("RatsSearch", "RatsSearch");
-        settings.setValue("dataDirectory", stay ? dataDirectory_ : entered);
+        settings.setValue("dataDirectory", entered);
         settings.sync();
         if (settings.status() != QSettings::NoError)
             error = tr("Could not save the new data directory.");
@@ -957,8 +993,8 @@ void SettingsDialog::onAccepted()
         QMessageBox::warning(this, tr("Data Directory"), error);
         return;
     }
-    saveSettings();
     needsRestart_ = needsRestart_ || !stay;
+    migrateNowRequested_ = migrateNow;
     accept();
 }
 

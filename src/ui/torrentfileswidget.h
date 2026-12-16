@@ -1,20 +1,20 @@
 #ifndef TORRENTFILESWIDGET_H
 #define TORRENTFILESWIDGET_H
 
-#include <QHeaderView>
 #include <QLabel>
-#include <QMap>
-#include <QSet>
-#include <QTreeWidget>
-#include <QVBoxLayout>
+#include <QThreadPool>
 #include <QVector>
 #include <QWidget>
+#include <atomic>
+#include <memory>
 
 #include "domain/torrent.h"
 
 namespace rats::app {
 class Application;
 }
+class QTreeView;
+class TorrentFileTreeModel;
 
 /**
  * @brief Widget for displaying torrent file list in a tree view
@@ -51,8 +51,7 @@ public:
     void setFiles(const QString& hash, const QString& name, const QVector<rats::domain::File>& files);
 
     /**
-     * @brief Display a torrent's files. Uses the torrent's embedded file list
-     * when complete, otherwise loads the repository's list via the application.
+     * @brief Display the supplied torrent's embedded file list.
      */
     void setTorrent(const rats::domain::Torrent& torrent);
 
@@ -61,7 +60,7 @@ public:
      */
     bool hasFiles() const;
     bool hasCompleteFiles(int expected) const { return fileCount_ > 0 && fileCount_ >= expected; }
-    void setStatus(const QString& text) { infoLabel_->setText(text); }
+    void setStatus(const QString& text);
 
     /**
      * @brief Clear the file tree
@@ -72,35 +71,21 @@ public:
 private:
     void setupUi();
 
-    // File tree building helpers
-    struct FileTreeNode {
-        QString name;
-        qint64 size = 0;
-        bool isFile = false;
-        int fileIndex = -1;
-        QMap<QString, FileTreeNode*> children;
-        ~FileTreeNode() { qDeleteAll(children); }
-    };
-
-    FileTreeNode* buildFileTree(const QVector<rats::domain::File>& files);
-    void addTreeNodeToWidget(FileTreeNode* node, QTreeWidgetItem* parent);
-    QString getFileTypeIcon(const QString& filename) const;
-
-
-    // Indices of the files currently checked in the tree.
-
-
+    void cancelBuild();
     rats::app::Application* app_ = nullptr;
 
     // UI elements
     QLabel* titleLabel_;
     QLabel* infoLabel_;
-    QTreeWidget* filesTree_;
+    QTreeView* filesTree_;
+    TorrentFileTreeModel* model_;
 
     // Current state
     QString currentHash_;
-    QString currentName_;
     int fileCount_ = 0;
+    bool hasStatus_ = false;
+    QThreadPool buildPool_;
+    std::shared_ptr<std::atomic_bool> buildCancellation_;
 };
 
 #endif // TORRENTFILESWIDGET_H

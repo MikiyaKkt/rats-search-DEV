@@ -12,16 +12,18 @@ The original repository was [DEgITx/rats-search](https://github.com/DEgITx/rats-
 | --- | --- |
 | Search | Better matching for Chinese and other scripts with continuous text, plus exact phrases in quotes, space-separated terms, and optional typo matching. File search requires all terms to match the same path. [Search guide](docs/MANUAL.md#searching-torrents-and-files) |
 | Search responsiveness | Desktop, API, and peer searches run in the background. The desktop accepts remote replies for the active request only and queries peers that support request IDs. It can still answer compatible searches from older clients. [Search notes](docs/SEARCH_EXECUTION_PLAN.md) |
+| Torrent library | Version 1.3.0 adds batch import from `.torrent` files, folders and magnet links. Browse the local index, inspect files, and exclude or restore individual torrents and selections. [Library guide](docs/MANUAL.md#importing-torrents) |
+| Content modes | Version 1.3.0 starts with adult content hidden in desktop search and the library. Five clicks on the icon at the left of the search bar within three seconds reveal the mode selector. [Content modes](docs/MANUAL.md#adult-content-modes) |
 | Favorites | Add multiple results at once, organize favorites in folders, and hide favorited torrents in search. Export selected items, a folder, or the entire collection as JSON or Excel, with optional file lists and favorite dates. [Favorites guide](docs/MANUAL.md#organizing-and-exporting-favorites) |
-| Data relocation | Copy the database, favorites, and settings to a new data directory on restart. The app switches after the copied database opens and keeps the original directory as a backup. [Data migration guide](docs/MANUAL.md#moving-the-data-directory) |
+| Data relocation | Move the database, favorites, and settings from Storage settings or at the next startup. The app pauses its services and opens the copied database before switching. The original directory remains as a backup. [Data migration guide](docs/MANUAL.md#moving-the-data-directory) |
 | Download controls | Select files, manage queue and bandwidth limits, set weekly bandwidth schedules, and configure seeding goals. [Download guide](docs/MANUAL.md#s3-advanced-controls) |
 | Indexer performance | Tune parallel metadata requests, the pending task limit, and database batch size. [Crawler guide](docs/MANUAL.md#crawler-concurrency) |
 
 ## Download and run
 
-Get [Rats Search Adv v1.2.1](https://github.com/MikiyaKkt/rats-search-DEV/releases/tag/v1.2.1) from this fork's release page.
+Get [Rats Search Adv v1.3.0](https://github.com/MikiyaKkt/rats-search-DEV/releases/tag/v1.3.0-adv) from this fork's release page.
 
-| Platform | v1.2.1 package |
+| Platform | v1.3.0 package |
 | --- | --- |
 | Windows x64 | Installer `*-setup.exe` or portable `.zip`. Extract the ZIP and run `RatsSearch.exe`. |
 | Linux x64 | `.AppImage` |
@@ -35,12 +37,12 @@ To run without a GUI, add `--console`. Add `--data-dir <path> --no-remember-data
 
 ## Build from source
 
-Use a C++17 compiler, CMake 3.16 or newer, Qt 6 with WebSockets and LinguistTools, and Ninja for the commands below. The release workflow uses Qt 6.10.1. On Windows, `build-windows.cmd` can prepare the toolchain and build, test, and package a portable ZIP. [Windows build guide](docs/BUILD_WINDOWS.md)
+Use a C++17 compiler, CMake 3.16 or newer, Qt 6 with WebSockets and LinguistTools, and Ninja for the commands below. The release workflow uses Qt 6.10.1. On Windows, run `build-windows.cmd -Release` from the desired source checkout to build, test, and package a versioned portable ZIP. [Windows build guide](docs/BUILD_WINDOWS.md)
 
-The commands below check out the published v1.2.1 source and its pinned submodules.
+The commands below check out the v1.3.0 source and its pinned submodules.
 
 ```bash
-git clone --branch v1.2.1 --recurse-submodules https://github.com/MikiyaKkt/rats-search-DEV.git
+git clone --branch v1.3.0-adv --recurse-submodules https://github.com/MikiyaKkt/rats-search-DEV.git
 cd rats-search-DEV
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRATS_SEARCH_BUILD_TESTS=ON
 cmake --build build --parallel

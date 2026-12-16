@@ -42,6 +42,7 @@ public:
      * Returns true only for network ports and data directory changes
      */
     bool needsRestart() const { return needsRestart_; }
+    bool migrateNowRequested() const { return migrateNowRequested_; }
 
 private slots:
     void onCheckTorrentsClicked();
@@ -64,7 +65,8 @@ private:
     QWidget* wrapInScrollArea(QWidget* content);
     void installScrollGuard(QWidget* container);
     void loadSettings();
-    void saveSettings();
+    bool saveSettings();
+    void applySettings(bool migrateNow);
     void updateSearchHistoryButton();
     // The content-type checkboxes as the CSV the config stores ("" = all).
     QString selectedContentTypes() const;
@@ -76,6 +78,7 @@ private:
     QString dataDirectory_;
 
     bool needsRestart_ = false;
+    bool migrateNowRequested_ = false;
 
     // Tab widget
     QTabWidget* tabWidget_;
@@ -92,6 +95,7 @@ private:
     QSpinBox* fontScaleSpin_;
     QCheckBox* checkUpdatesCheck_;
     QCheckBox* searchHistoryCheck_;
+    QSpinBox* libraryPageSizeSpin_;
     QPushButton* clearSearchHistoryButton_;
 
     // Network settings

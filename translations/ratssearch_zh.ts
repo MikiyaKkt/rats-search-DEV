@@ -273,13 +273,17 @@ Start downloading torrents from the search results!</source>
     <message><source>Data migration</source><translation>数据迁移</translation></message>
     <message><source>Copying database and profile…</source><translation>正在复制数据库和用户数据…</translation></message>
     <message><source>Cancel</source><translation>取消</translation></message>
-    <message><source>The source database is still in use.</source><translation>原数据库仍在使用中。</translation></message>
+    <message><source>Pausing indexing and closing the database…</source><translation>正在暂停索引并关闭数据库…</translation></message>
+    <message><source>Waiting for the source database to close…</source><translation>正在等待原数据库关闭…</translation></message>
+    <message><source>Could not lock the source data directory.</source><translation>无法锁定原数据目录。</translation></message>
+    <message><source>The source database is still in use. The migration request has been kept.</source><translation>原数据库仍在使用中。迁移请求已保留。</translation></message>
     <message><source>The destination is in use or cannot be locked.</source><translation>目标目录正在使用中，或无法锁定。</translation></message>
     <message><source>The copied database could not be opened. The original location is still selected.</source><translation>无法打开复制后的数据库，仍使用原位置。</translation></message>
     <message><source>Could not save the new data directory.</source><translation>无法保存新的数据目录。</translation></message>
     <message><source>Choose an absolute destination path.</source><translation>请选择绝对目标路径。</translation></message>
     <message><source>Choose a destination outside the current data directory.</source><translation>请选择当前数据目录之外的位置。</translation></message>
     <message><source>Choose an empty folder or a new folder inside an existing directory.</source><translation>请选择空文件夹，或在已有目录内指定新文件夹。</translation></message>
+    <message><source>The database cannot open this Windows path. Choose a destination using characters supported by the system code page.</source><translation>数据库无法打开此 Windows 路径。请选择仅含系统代码页支持字符的目标路径，例如使用英文字母和数字。</translation></message>
     <message><source>The destination folder already contains files.</source><translation>目标文件夹已包含文件。</translation></message>
     <message><source>Could not save the migration request.</source><translation>无法保存迁移请求。</translation></message>
     <message><source>Could not clear the migration request.</source><translation>无法清除迁移请求。</translation></message>
@@ -299,6 +303,7 @@ Start downloading torrents from the search results!</source>
     <message><source>Use the .%1 filename extension for this format.</source><translation>此格式的文件扩展名应为 .%1。</translation></message>
     <message><source>Title</source><translation>标题</translation></message>
     <message><source>Magnet link</source><translation>磁力链接</translation></message>
+    <message><source>Invalid magnet link</source><translation>无效的磁力链接</translation></message>
     <message><source>Info hash</source><translation>信息哈希</translation></message>
     <message><source>Folder</source><translation>收藏文件夹</translation></message>
     <message><source>Added to Favorites (UTC)</source><translation>收藏时间（UTC）</translation></message>
@@ -479,16 +484,6 @@ or they will be added automatically when you create or import a torrent.</source
         <location filename="../src/ui/mainwindow.cpp" line="227"/>
         <source>Filter results by content type</source>
         <translation>按内容类型筛选结果</translation>
-    </message>
-    <message>
-        <location filename="../src/ui/mainwindow.cpp" line="229"/>
-        <source>Safe</source>
-        <translation>安全</translation>
-    </message>
-    <message>
-        <location filename="../src/ui/mainwindow.cpp" line="230"/>
-        <source>Safe search: hide adult content</source>
-        <translation>安全搜索：隐藏成人内容</translation>
     </message>
     <message>
         <location filename="../src/ui/mainwindow.cpp" line="236"/>
@@ -1613,6 +1608,10 @@ Do you want to install the update now?</source>
 <context>
     <name>SettingsDialog</name>
     <message><source>Migrate current data on restart</source><translation>重启时迁移当前数据</translation></message>
+    <message><source>Pause indexing and migrate now</source><translation>暂停索引并立即迁移</translation></message>
+    <message><source>Indexing and downloads pause during migration.</source><translation>迁移期间会暂停索引和下载。</translation></message>
+    <message><source>Choose a different data directory to migrate.</source><translation>请选择不同的数据目录作为迁移目标。</translation></message>
+    <message><source>Could not save settings.</source><translation>无法保存设置。</translation></message>
     <message><source>Migration requires an empty destination and keeps the original files as a backup.</source><translation>迁移需要空目标文件夹，原文件会保留为备份。</translation></message>
     <message><source>Could not save the new data directory.</source><translation>无法保存新的数据目录。</translation></message>
     <message><source>Metadata concurrency limit:</source><translation>元数据并发上限：</translation></message>
@@ -2450,6 +2449,7 @@ Do you want to install the update now?</source>
 </context>
 <context>
     <name>TorrentFilesWidget</name>
+    <message><source>Preparing file list…</source><translation>正在整理文件列表…</translation></message>
     <message>
         <location filename="../src/ui/torrentfileswidget.cpp" line="31"/>
         <source>📁 Files</source>
@@ -2653,6 +2653,150 @@ Do you want to install the update now?</source>
     <message>
         <source>Rebuilding the search index</source>
         <translation>正在重建搜索索引</translation>
+    </message>
+</context>
+<context>
+    <name>MainWindow</name>
+    <message>
+        <source>Torrent Library</source>
+        <translation>种子库</translation>
+    </message>
+    <message>
+        <source>Exclude selected torrents...</source>
+        <translation>排除所选种子…</translation>
+    </message>
+</context>
+<context>
+    <name>SettingsDialog</name>
+    <message><source>Torrent library items per page</source><translation>种子库每页条数</translation></message>
+    <message><source>Could not save the torrent library page size.</source><translation>无法保存种子库每页条数。</translation></message>
+    <message>
+        <source>Manage excluded torrents...</source>
+        <translation>管理已排除的种子…</translation>
+    </message>
+</context>
+<context>
+    <name>TorrentLibraryWidget</name>
+    <message><source>Items per page</source><translation>每页条数</translation></message>
+    <message><source>Could not save the torrent library page size.</source><translation>无法保存种子库每页条数。</translation></message>
+    <message><source>Re-fetch metadata</source><translation>重新获取元数据</translation></message>
+    <message><source>Re-fetching torrent metadata…</source><translation>正在重新获取种子元数据…</translation></message>
+    <message><source>Torrent metadata refreshed.</source><translation>种子元数据已更新。</translation></message>
+    <message><source>Could not refresh torrent metadata.</source><translation>无法更新种子元数据。</translation></message>
+    <message><source>Filter by content type</source><translation>按内容类型筛选</translation></message>
+    <message><source>All types</source><translation>所有类型</translation></message>
+    <message><source>Video</source><translation>视频</translation></message>
+    <message><source>Audio</source><translation>音频</translation></message>
+    <message><source>Books</source><translation>书籍</translation></message>
+    <message><source>Pictures</source><translation>图片</translation></message>
+    <message><source>Software</source><translation>软件</translation></message>
+    <message><source>Games</source><translation>游戏</translation></message>
+    <message><source>Archives</source><translation>压缩包</translation></message>
+    <message><source>Refresh</source><translation>刷新</translation></message>
+    <message><source>Previous</source><translation>上一页</translation></message>
+    <message><source>Next</source><translation>下一页</translation></message>
+    <message><source>Loading...</source><translation>正在加载…</translation></message>
+    <message><source>Could not load the library. Try Refresh.</source><translation>无法加载种子库。请尝试刷新。</translation></message>
+    <message><source>No torrents</source><translation>没有种子</translation></message>
+    <message><source>Page number</source><translation>页码</translation></message>
+    <message><source>Torrents: %L1</source><translation>共 %L1 个种子</translation></message>
+    <message><source>Exclude selected torrents...</source><translation>排除所选种子…</translation></message>
+    <message><source>Exclude torrents</source><translation>排除种子</translation></message>
+    <message numerus="yes">
+        <source>Exclude %n selected torrent(s) from this library and search results?</source>
+        <translation><numerusform>要从本机种子库和搜索结果中排除所选的 %n 个种子吗？</numerusform></translation>
+    </message>
+    <message><source>Could not save the exclusion list.</source><translation>无法保存排除列表。</translation></message>
+    <message><source>Excluded torrents</source><translation>已排除的种子</translation></message>
+    <message><source>Find by Info Hash</source><translation>按 Info Hash 查找</translation></message>
+    <message><source>Restore selected</source><translation>恢复所选种子</translation></message>
+</context>
+<context>
+    <name>MainWindow</name>
+    <message><source>Import .torrent &amp;files...</source><translation>导入 .torrent 文件(&amp;F)…</translation></message>
+    <message><source>Add .torrent files to the search index</source><translation>将 .torrent 文件添加到搜索索引</translation></message>
+    <message><source>Import a .torrent &amp;folder...</source><translation>从目录导入 .torrent(&amp;D)…</translation></message>
+    <message><source>Import &amp;magnet links...</source><translation>导入磁力链接(&amp;M)…</translation></message>
+    <message><source>Select torrent files</source><translation>选择种子文件</translation></message>
+    <message><source>Select a torrent folder</source><translation>选择种子目录</translation></message>
+    <message><source>Torrent Files (*.torrent *.TORRENT);;All Files (*)</source><translation>种子文件 (*.torrent *.TORRENT);;所有文件 (*)</translation></message>
+</context>
+<context>
+    <name>TorrentImportDialog</name>
+    <message><source>Import torrent files</source><translation>导入种子文件</translation></message>
+    <message numerus="yes"><source>%n selected file or folder(s)</source><translation><numerusform>已选择 %n 个文件或目录</numerusform></translation></message>
+    <message><source>Include subfolders</source><translation>包含子目录</translation></message>
+    <message><source>Also add to Favorites</source><translation>同时加入收藏</translation></message>
+    <message><source>Import</source><translation>导入</translation></message>
+    <message><source>Cancel import</source><translation>取消导入</translation></message>
+    <message><source>Retry failed items</source><translation>重试失败项</translation></message>
+    <message><source>File or folder</source><translation>文件或目录</translation></message>
+    <message><source>Result</source><translation>结果</translation></message>
+    <message><source>Details</source><translation>详情</translation></message>
+    <message><source>Added</source><translation>已新增</translation></message>
+    <message><source>Already in library</source><translation>已在库</translation></message>
+    <message><source>Excluded</source><translation>已排除</translation></message>
+    <message><source>Rejected by import filters</source><translation>被入库规则拒绝</translation></message>
+    <message><source>File read or parse failed</source><translation>读取或解析失败</translation></message>
+    <message><source>Index write failed</source><translation>写入索引失败</translation></message>
+    <message><source>Folder scan skipped or failed</source><translation>目录扫描跳过或失败</translation></message>
+    <message><source>Scanning and importing torrent files…</source><translation>正在扫描并导入种子文件…</translation></message>
+    <message><source>Cancelling after the current write…</source><translation>完成当前写入后取消…</translation></message>
+    <message><source>Import cancelled. Completed items were kept.</source><translation>导入已取消，已完成的条目已保留。</translation></message>
+    <message><source>No torrent files found.</source><translation>没有找到种子文件。</translation></message>
+    <message><source>Import complete.</source><translation>导入完成。</translation></message>
+    <message><source>Could not save Favorites.</source><translation>无法保存收藏。</translation></message>
+    <message><source>Processed %1 · Added %2 · Already in library %3 · Excluded %4 · Rejected %5 · Failed %6</source><translation>已处理 %1 · 新增 %2 · 已在库 %3 · 已排除 %4 · 已拒绝 %5 · 失败 %6</translation></message>
+    <message><source>Import magnet links</source><translation>导入磁力链接</translation></message>
+    <message><source>Magnet links</source><translation>磁力链接</translation></message>
+    <message><source>Paste one magnet link per line</source><translation>粘贴磁力链接，每行一条</translation></message>
+    <message><source>Magnet link</source><translation>磁力链接</translation></message>
+    <message><source>Duplicate link</source><translation>重复链接</translation></message>
+    <message><source>Network unavailable</source><translation>网络不可用</translation></message>
+    <message><source>Metadata timeout</source><translation>获取元数据超时</translation></message>
+    <message><source>Metadata retrieval or verification failed</source><translation>元数据获取或验证失败</translation></message>
+    <message><source>Retrieving and indexing torrent metadata…</source><translation>正在获取种子元数据并入库…</translation></message>
+    <message><source>Cancelling pending metadata lookups…</source><translation>正在取消尚未完成的元数据查询…</translation></message>
+    <message><source>No magnet links found.</source><translation>没有找到磁力链接。</translation></message>
+    <message><source>Processed %1 · Added %2 · Already in library %3 · Excluded %4 · Rejected %5 · Failed %6 · Duplicates %7</source><translation>已处理 %1 · 新增 %2 · 已在库 %3 · 已排除 %4 · 已拒绝 %5 · 失败 %6 · 重复 %7</translation></message>
+</context>
+<context>
+    <name>rats::service::MagnetImporter</name>
+    <message><source>BitTorrent v2-only links are not supported.</source><translation>暂不支持仅含 BitTorrent v2 哈希的链接。</translation></message>
+    <message><source>Enter a magnet link with a valid BitTorrent v1 info hash.</source><translation>请输入含有效 BitTorrent v1 Info Hash 的磁力链接。</translation></message>
+    <message><source>Could not check the local index.</source><translation>无法查询本地索引。</translation></message>
+    <message><source>This hash conflicts with another index entry.</source><translation>此哈希与另一条索引记录发生冲突。</translation></message>
+    <message><source>Could not check the local file list.</source><translation>无法查询本地文件清单。</translation></message>
+    <message><source>Timed out waiting for torrent metadata.</source><translation>等待种子元数据超时。</translation></message>
+    <message><source>Could not retrieve and verify torrent metadata.</source><translation>无法获取并验证种子元数据。</translation></message>
+    <message><source>BitTorrent networking is unavailable.</source><translation>BitTorrent 网络不可用。</translation></message>
+    <message><source>Another line in this batch has the same info hash.</source><translation>此批次中已有一条链接使用相同的 Info Hash。</translation></message>
+</context>
+<context>
+    <name>rats::service::TorrentFileImporter</name>
+    <message><source>Directory links are skipped.</source><translation>已跳过目录链接。</translation></message>
+    <message><source>Could not read the directory.</source><translation>无法读取目录。</translation></message>
+    <message><source>Could not read or parse the torrent file.</source><translation>无法读取或解析种子文件。</translation></message>
+    <message><source>The index did not confirm this item.</source><translation>索引未确认此条目的写入。</translation></message>
+</context>
+<context>
+    <name>TorrentEngine</name>
+    <message><source>Torrent file exceeds the %1 MiB import limit.</source><translation>种子文件超出 %1 MiB 的导入上限。</translation></message>
+</context>
+<context>
+    <name>MainWindow</name>
+    <message><source>Adult content mode</source><translation>成人内容模式</translation></message>
+    <message><source>Hide adult content</source><translation>隐藏成人内容</translation></message>
+    <message><source>All content</source><translation>全部内容</translation></message>
+    <message><source>Adult content only</source><translation>仅成人内容</translation></message>
+    <message><source>Could not save the adult content mode.</source><translation>无法保存成人内容模式。</translation></message>
+    <message><source>Could not save the adult content unlock.</source><translation>无法保存成人内容模式的解锁状态。</translation></message>
+</context>
+<context>
+    <name>rats::rest::ApiRouter</name>
+    <message>
+        <source>Invalid adultMode. Use hide, all, or only.</source>
+        <translation>adultMode 无效，请使用 hide、all 或 only。</translation>
     </message>
 </context>
 </TS>

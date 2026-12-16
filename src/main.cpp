@@ -4,10 +4,12 @@
 #include <QDebug>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QMessageBox>
 #include <QProgressDialog>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QThread>
 
 #include <csignal>
 #include <iostream>
@@ -146,14 +148,14 @@ static QString resolveDataDirectory(QCommandLineParser& parser, const QCommandLi
 {
     QString dataDir;
     if (parser.isSet(dataDirOption)) {
-        dataDir = parser.value(dataDirOption);
+        dataDir = QDir(parser.value(dataDirOption)).absolutePath();
         if(!parser.isSet("no-remember-data-dir"))saveDataDirectory(dataDir);
     } else {
         dataDir = getSavedDataDirectory();
         if (dataDir.isEmpty())
             dataDir = defaultDataDirectory;
     }
-    return dataDir;
+    return QDir(dataDir).absolutePath();
 }
 
 static void configureLogging(const QString& dataDir)
@@ -230,7 +232,7 @@ static void reportMigrationsToConsole(rats::app::Application* application)
 // Console mode on the new rats:: architecture: build the composition root,
 // start it, and run the event loop until interrupted. No widgets.
 static int runConsoleApplication(QCoreApplication& app, rats::app::Application::Options options,
-    const std::function<bool(bool)>& completeRelocation)
+    const std::function<bool(bool)>& completeRelocation, bool allowDatabaseRecovery)
 {
     options.headless = true;
     g_app = &app;
@@ -239,7 +241,7 @@ static int runConsoleApplication(QCoreApplication& app, rats::app::Application::
 
     auto application = std::make_unique<rats::app::Application>(std::move(options));
     reportMigrationsToConsole(application.get());
-    const bool started = application->start();
+    const bool started = application->start(allowDatabaseRecovery);
     if (!completeRelocation(started) || !started) {
         qCritical() << "Failed to start application";
         return 1;
@@ -316,19 +318,53 @@ int main(int argc, char* argv[])
     }
 
     namespace relocation = rats::app::relocation;
-    const QString originalDataDir = dataDir;
-    const auto request = relocation::pending(originalDataDir);
+    QString originalDataDir = dataDir;
+    auto request = relocation::pending(originalDataDir);
     const auto relocationMessage = [consoleMode](const QString& message) {
         qWarning().noquote() << message;
         if (!consoleMode)
             QMessageBox::warning(nullptr, QCoreApplication::translate("DataRelocation", "Data migration"), message);
     };
     std::unique_ptr<rats::bootstrap::SingleInstanceGuard> sourceGuard;
-    if (!request.destination.isEmpty()) {
+    const auto prepareRelocation = [&] {
+        if (request.destination.isEmpty())
+            return;
+        if (!instanceGuard->holdsLock()) {
+            relocationMessage(QCoreApplication::translate("DataRelocation", "Could not lock the source data directory."));
+            return;
+        }
+        // On Windows, searchd can still be finishing its last flush in a
+        // detached process even though the application lock is free.
+        std::unique_ptr<QProgressDialog> waiting;
+        if (!consoleMode && rats::data::Manticore::hasLiveDaemon(originalDataDir)) {
+            waiting = std::make_unique<QProgressDialog>(
+                QCoreApplication::translate("DataRelocation", "Waiting for the source database to close…"), QString(), 0, 0);
+            waiting->setAttribute(Qt::WA_QuitOnClose, false);
+            waiting->show();
+        }
+        const auto waitUntilOffline = [&] {
+            QElapsedTimer daemonWait;
+            daemonWait.start();
+            while (rats::data::Manticore::hasLiveDaemon(originalDataDir) && daemonWait.elapsed() < 10000) {
+                if (waiting)
+                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                QThread::msleep(100);
+            }
+            return !rats::data::Manticore::hasLiveDaemon(originalDataDir);
+        };
+        bool offline = waitUntilOffline();
+        if (!offline) {
+            rats::data::Manticore::stopDetachedProfileDaemon(originalDataDir);
+            offline = waitUntilOffline();
+        }
+        waiting.reset();
+        if (!offline) {
+            relocationMessage(QCoreApplication::translate("DataRelocation",
+                "The source database is still in use. The migration request has been kept."));
+            return;
+        }
         QString error;
-        if (!instanceGuard->holdsLock() || rats::data::Manticore::hasLiveDaemon(originalDataDir)) {
-            error = QCoreApplication::translate("DataRelocation", "The source database is still in use.");
-        } else {
+        {
             std::unique_ptr<QProgressDialog> dialog;
             if (!consoleMode) {
                 dialog = std::make_unique<QProgressDialog>(
@@ -352,7 +388,8 @@ int main(int argc, char* argv[])
             });
             if (error.isEmpty()) {
                 auto destinationGuard = std::make_unique<rats::bootstrap::SingleInstanceGuard>(request.destination);
-                if (destinationGuard->tryAcquire() && destinationGuard->holdsLock()) {
+                if (destinationGuard->tryAcquire() && destinationGuard->holdsLock()
+                    && !rats::data::Manticore::hasLiveDaemon(request.destination)) {
                     sourceGuard = std::move(instanceGuard);
                     instanceGuard = std::move(destinationGuard);
                     dataDir = request.destination;
@@ -366,7 +403,8 @@ int main(int argc, char* argv[])
             if (const auto clearError = relocation::clear(originalDataDir); !clearError.isEmpty())
                 relocationMessage(clearError);
         }
-    }
+    };
+    prepareRelocation();
     const auto completeRelocation = [&](bool started) {
         if (!sourceGuard)
             return true;
@@ -378,6 +416,7 @@ int main(int argc, char* argv[])
         }
         if (!parser.isSet("no-remember-data-dir") && !saveDataDirectory(dataDir)) {
             relocationMessage(QCoreApplication::translate("DataRelocation", "Could not save the new data directory."));
+            relocation::clear(originalDataDir);
             return false;
         }
         relocation::finish(originalDataDir, request);
@@ -405,33 +444,76 @@ int main(int argc, char* argv[])
         }
     }
 
-    if (consoleMode)
-        return runConsoleApplication(*qapp, std::move(options), completeRelocation);
-
-    // ---- GUI mode --------------------------------------------------------
-    auto application = std::make_unique<rats::app::Application>(std::move(options));
-    // Blocking pre-start migrations run inside start(), before MainWindow exists
-    // and before the event loop is entered — the splash draws itself from inside
-    // that call, and stays hidden when there is no migration to run.
-    // The splash is the first styled window, so the user's font is set here; the
-    // Theme keeps it for every window after.
-    rats::ui::Theme::instance().setFont(application->config()->uiFontFamily(), application->config()->uiFontScale());
-    MigrationProgressWindow migrationSplash(application->migrations(), application->config()->darkMode());
-    const bool started = application->start();
-    if (!completeRelocation(started) || !started) {
-        qCritical() << "Failed to start application";
-        return 1;
+    if (consoleMode) {
+        const int result = runConsoleApplication(*qapp, options, completeRelocation, !sourceGuard);
+        if (!sourceGuard)
+            return result;
+        instanceGuard = std::move(sourceGuard);
+        options.dataDirectory = originalDataDir;
+        configureLogging(originalDataDir);
+        return runConsoleApplication(*qapp, std::move(options), [](bool) { return true; }, true);
     }
 
-    MainWindow window(application.get());
-    // A second launch is the user asking for the window, even when this instance
-    // is sitting minimized in the tray.
-    QObject::connect(instanceGuard.get(), &rats::bootstrap::SingleInstanceGuard::secondInstanceStarted, &window,
-        &MainWindow::bringToFront);
-    if (!application->config()->startMinimized())
-        window.show();
+    // ---- GUI mode --------------------------------------------------------
+    bool reopenWindow = false;
+    for (;;) {
+        options.dataDirectory = dataDir;
+        auto application = std::make_unique<rats::app::Application>(options);
+        rats::ui::Theme::instance().setFont(application->config()->uiFontFamily(), application->config()->uiFontScale());
+        bool started;
+        {
+            MigrationProgressWindow migrationSplash(application->migrations(), application->config()->darkMode());
+            started = application->start(!sourceGuard);
+        }
+        if (!completeRelocation(started) || !started) {
+            if (!sourceGuard) {
+                qCritical() << "Failed to start application";
+                return 1;
+            }
+            application->stop();
+            application.reset();
+            instanceGuard = std::move(sourceGuard);
+            dataDir = originalDataDir;
+            configureLogging(dataDir);
+            reopenWindow = true;
+            continue;
+        }
 
-    const int rc = qapp->exec();
-    application->stop();
-    return rc;
+        bool migrateNow = false;
+        int rc;
+        {
+            MainWindow window(application.get());
+            QObject::connect(instanceGuard.get(), &rats::bootstrap::SingleInstanceGuard::secondInstanceStarted,
+                &window, &MainWindow::bringToFront);
+            QObject::connect(&window, &MainWindow::dataMigrationRequested, qapp.get(), [&] {
+                migrateNow = true;
+                QCoreApplication::exit();
+            });
+            if (reopenWindow || !application->config()->startMinimized())
+                window.show();
+            rc = qapp->exec();
+        }
+        if (!migrateNow) {
+            application->stop();
+            return rc;
+        }
+
+        // Quiesce every database writer, then release searchd. Recreate
+        // services bound to absolute paths instead of reusing the old objects.
+        {
+            QProgressDialog stopping(QCoreApplication::translate("DataRelocation", "Pausing indexing and closing the database…"),
+                QString(), 0, 0);
+            stopping.setAttribute(Qt::WA_QuitOnClose, false);
+            stopping.show();
+            QCoreApplication::processEvents();
+            application->stop();
+        }
+        application.reset();
+        originalDataDir = dataDir;
+        request = relocation::pending(originalDataDir);
+        prepareRelocation();
+        if (dataDir != originalDataDir)
+            configureLogging(dataDir);
+        reopenWindow = true;
+    }
 }

@@ -166,4 +166,15 @@ void ContentClassifier::classify(Torrent& torrent)
     torrent.contentCategory = c.category;
 }
 
+bool ContentClassifier::resolveRemoteCategory(Torrent& torrent)
+{
+    if (torrent.files <= 0 || torrent.fileList.size() < torrent.files)
+        return torrent.contentCategory != ContentCategory::Unknown;
+
+    const auto detected = classify(torrent.name, torrent.fileList).category;
+    if (detected == ContentCategory::XXX || torrent.contentCategory == ContentCategory::Unknown)
+        torrent.contentCategory = detected;
+    return true;
+}
+
 } // namespace rats::domain

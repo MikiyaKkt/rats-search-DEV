@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "adultmodeunlockgesture.h"
 #include "searchresultmodel.h"
 #include "theme.h"
 #include "torrentdetailspanel.h"
@@ -12,7 +13,9 @@
 #include "favoriteswidget.h"
 #include "feedwidget.h"
 #include "toptorrentswidget.h"
+#include "torrentlibrarywidget.h"
 #include "torrentfileswidget.h"
+#include "torrentimportdialog.h"
 
 // Settings dialog
 #include "settingsdialog.h"
@@ -35,6 +38,8 @@
 #include "services/database_sync_service.h"
 #include "services/download_service.h"
 #include "services/indexing_service.h"
+#include "services/magnet_importer.h"
+#include "services/torrent_file_importer.h"
 #include "services/migration_service.h"
 #include "services/peer_registry.h"
 #include "services/search_service.h"
@@ -101,6 +106,7 @@
 #include <utility>
 
 using rats::Result;
+using rats::domain::AdultContentMode;
 using rats::domain::SearchHit;
 using rats::domain::Torrent;
 using rats::service::SearchService;
@@ -202,6 +208,12 @@ void MainWindow::setupUi()
 
     QLabel* logoLabel = new QLabel("🐀");
     logoLabel->setObjectName("logoLabel");
+    adultModeUnlock_ = new AdultModeUnlockGesture(logoLabel, [this] {
+        if (app_->config()->unlockDesktopAdultModes())
+            return true;
+        showStatusMessage(tr("Could not save the adult content unlock."), 5000);
+        return false;
+    });
     searchLayout->addWidget(logoLabel);
 
     QLabel* titleLabel = new QLabel("Rats Search Adv");
@@ -237,11 +249,13 @@ void MainWindow::setupUi()
     typeComboBox->setMinimumHeight(44);
     typeComboBox->setToolTip(tr("Filter results by content type"));
 
-    safeSearchCheckBox = new QCheckBox(tr("Safe"), this);
-    safeSearchCheckBox->setToolTip(tr("Safe search: hide adult content"));
-    safeSearchCheckBox->setCursor(Qt::PointingHandCursor);
-    if (app_ && app_->config())
-        safeSearchCheckBox->setChecked(app_->config()->safeSearch());
+    adultModeCombo_ = new QComboBox(this);
+    adultModeCombo_->setObjectName(QStringLiteral("adultContentMode"));
+    adultModeCombo_->setAccessibleName(tr("Adult content mode"));
+    adultModeCombo_->addItem(tr("Hide adult content"), static_cast<int>(AdultContentMode::Hide));
+    adultModeCombo_->addItem(tr("All content"), static_cast<int>(AdultContentMode::All));
+    adultModeCombo_->addItem(tr("Adult content only"), static_cast<int>(AdultContentMode::Only));
+    adultModeCombo_->hide();
 
     fuzzySearchCheckBox = new QCheckBox(tr("Fuzzy"), this);
     fuzzySearchCheckBox->setObjectName(QStringLiteral("fuzzySearchCheckBox"));
@@ -266,7 +280,7 @@ void MainWindow::setupUi()
     searchLayout->addWidget(searchLineEdit, 1);
     searchLayout->addWidget(typeComboBox);
     searchLayout->addWidget(filtersButton);
-    searchLayout->addWidget(safeSearchCheckBox);
+    searchLayout->addWidget(adultModeCombo_);
     searchLayout->addWidget(fuzzySearchCheckBox);
     searchLayout->addWidget(sortComboBox);
     searchLayout->addWidget(searchButton);
@@ -298,6 +312,7 @@ void MainWindow::setupUi()
     remoteResultsTimer_->setSingleShot(true);
     connect(remoteResultsTimer_, &QTimer::timeout, this, [this] {
         auto results = std::exchange(pendingRemoteResults_, {});
+        results.removeIf([this](const auto& hit) { return !torrentVisibleForSearch(hit.torrent); });
         searchResultModel->addResults(results);
     });
     torrentDelegate = new TorrentItemDelegate(this);
@@ -332,6 +347,9 @@ void MainWindow::setupUi()
     searchTabLayout->addLayout(searchActions);
     searchTabLayout->addWidget(resultsTableView);
     tabWidget->addTab(searchTab, tr("Search Results"));
+
+    libraryWidget_ = new TorrentLibraryWidget(this);
+    tabWidget->addTab(libraryWidget_, tr("Torrent Library"));
 
     topTorrentsWidget = new TopTorrentsWidget(this);
     tabWidget->addTab(topTorrentsWidget, tr("🔥 Top"));
@@ -380,16 +398,19 @@ void MainWindow::setupUi()
         [this, rememberSizes](int, int) { rememberSizes(mainSplitter, detailsSplitterSizes_); });
     connect(verticalSplitter, &QSplitter::splitterMoved, this,
         [this, rememberSizes](int, int) { rememberSizes(verticalSplitter, filesSplitterSizes_); });
+    syncDesktopAdultContent();
 }
 
 void MainWindow::setupMenuBar()
 {
     QMenu* fileMenu = menuBar()->addMenu(tr("&File"));
 
-    QAction* addTorrentAction = fileMenu->addAction(tr("📥 &Add Torrent..."));
+    QAction* addTorrentAction = fileMenu->addAction(tr("Import .torrent &files..."));
     addTorrentAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_O));
-    addTorrentAction->setToolTip(tr("Add a .torrent file to the search index"));
+    addTorrentAction->setToolTip(tr("Add .torrent files to the search index"));
     connect(addTorrentAction, &QAction::triggered, this, &MainWindow::addTorrentFile);
+    fileMenu->addAction(tr("Import a .torrent &folder..."), this, &MainWindow::addTorrentDirectory);
+    fileMenu->addAction(tr("Import &magnet links..."), this, &MainWindow::addMagnetLinks);
 
     QAction* createTorrentAction = fileMenu->addAction(tr("🔨 &Create Torrent..."));
     createTorrentAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N));
@@ -534,6 +555,7 @@ void MainWindow::wireWidgets()
     // Every tab/panel reaches its services through the shared Application.
     if (topTorrentsWidget)
         topTorrentsWidget->setApplication(app_);
+    libraryWidget_->setApplication(app_);
     if (feedWidget)
         feedWidget->setApplication(app_);
     if (downloadsWidget)
@@ -595,12 +617,21 @@ void MainWindow::connectSearchSignals()
             return;
         performSearch(currentSearchQuery_);
     });
-    connect(safeSearchCheckBox, &QCheckBox::toggled, this, [this](bool checked) {
-        if (app_ && app_->config())
-            app_->config()->setSafeSearch(checked);
-        if (!currentSearchQuery_.isEmpty())
-            performSearch(currentSearchQuery_);
+    connect(adultModeCombo_, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (index < 0 || !app_->config())
+            return;
+        const auto mode = static_cast<AdultContentMode>(adultModeCombo_->itemData(index).toInt());
+        if (!app_->config()->setDesktopAdultMode(mode)) {
+            syncDesktopAdultContent();
+            showStatusMessage(tr("Could not save the adult content mode."), 5000);
+        }
     });
+    if (app_->config()) {
+        connect(app_->config(), &rats::app::ConfigStore::configChanged, this, [this](const QStringList& keys) {
+            if (keys.contains(QStringLiteral("desktopAdultMode")) || keys.contains(QStringLiteral("desktopAdultModesUnlocked")))
+                syncDesktopAdultContent();
+        });
+    }
     connect(fuzzySearchCheckBox, &QCheckBox::toggled, this, [this] {
         if (!currentSearchQuery_.isEmpty())
             performSearch(currentSearchQuery_);
@@ -632,6 +663,44 @@ void MainWindow::connectTabSignals()
     // Every torrent-table / activity tab exposes the same three signals (payload
     // is rats::domain::Torrent). Selecting shows the details panel and remembers
     // the selection per tab so switching back can restore it.
+
+    connect(libraryWidget_, &TorrentLibraryWidget::torrentSelected, this, [this](const Torrent& torrent) {
+        tabSelection_[libraryWidget_] = torrent;
+        showTorrentDetails(torrent);
+    });
+    connect(libraryWidget_, &TorrentLibraryWidget::torrentDoubleClicked, this, &MainWindow::openMagnetLink);
+    connect(libraryWidget_, &TorrentLibraryWidget::exportTorrentRequested, this, &MainWindow::exportTorrentToFile);
+    connect(libraryWidget_, &TorrentLibraryWidget::statusMessage, this, &MainWindow::showStatusMessage);
+    connect(libraryWidget_, &TorrentLibraryWidget::metadataRefreshed, this, [this] {
+        if (!currentSearchQuery_.isEmpty())
+            performSearch(currentSearchQuery_, false);
+    });
+    connect(libraryWidget_, &TorrentLibraryWidget::pageChanging, this, [this] {
+        tabSelection_.remove(libraryWidget_);
+        if (tabWidget->currentWidget() == libraryWidget_)
+            onDetailsPanelCloseRequested();
+    });
+    connect(app_->torrents(), &rats::data::TorrentRepository::exclusionsChanged, this, [this] {
+        const auto hidden = [this](const QString& hash) { return app_->torrents()->isExcluded(hash); };
+        pendingRemoteResults_.removeIf([&](const auto& hit) { return hidden(hit.torrent.hash); });
+        for (auto it = tabSelection_.begin(); it != tabSelection_.end();) {
+            if (hidden(it.value().hash))
+                it = tabSelection_.erase(it);
+            else
+                ++it;
+        }
+        if (hidden(detailsPanel->currentHash()))
+            onDetailsPanelCloseRequested();
+        QVector<SearchHit> visible;
+        const int count = searchResultModel->resultCount();
+        for (int row = 0; row < count; ++row) {
+            auto hit = searchResultModel->getHit(row);
+            if (!hidden(hit.torrent.hash))
+                visible.append(std::move(hit));
+        }
+        if (visible.size() != count)
+            searchResultModel->setResults(visible);
+    });
 
     // Top torrents
     connect(topTorrentsWidget, &TopTorrentsWidget::torrentSelected, this, [this](const Torrent& t) {
@@ -783,8 +852,11 @@ void MainWindow::connectServiceSignals()
         auto* exporter = app_->exporter();
         connect(exporter, &rats::service::TorrentExporter::exportReady, this, &MainWindow::onExportReady);
         connect(exporter, &rats::service::TorrentExporter::exportFailed, this,
-            [this](const QString&, const QString& reason) {
-                QMessageBox::warning(this, tr("Export Torrent"), tr("Could not export the torrent.\n\n%1").arg(reason));
+            [this](const QString& hash, const QString& reason) {
+                const bool visible = canFinishTorrentExport(hash);
+                protectedExports_.remove(hash);
+                if (visible)
+                    QMessageBox::warning(this, tr("Export Torrent"), tr("Could not export the torrent.\n\n%1").arg(reason));
             });
         connect(exporter, &rats::service::TorrentExporter::statusMessage, this,
             [this](const QString& message, int timeoutMs) { showStatusMessage(message, timeoutMs); });
@@ -876,7 +948,7 @@ void MainWindow::connectPeerSignals()
             return;
         for (const auto& value : torrents) {
             auto hit = codec::searchHitFromJson(value.toObject());
-            if (hit.torrent.isValid())
+            if (torrentVisibleForSearch(hit.torrent))
                 pendingRemoteResults_.append(std::move(hit));
         }
         if (!pendingRemoteResults_.isEmpty() && !remoteResultsTimer_->isActive())
@@ -1047,7 +1119,24 @@ void MainWindow::resetSearchFilters()
     filesMaxSpin->setValue(0);
 }
 
-void MainWindow::performSearch(const QString& query)
+void MainWindow::syncDesktopAdultContent()
+{
+    const auto* config = app_ ? app_->config() : nullptr;
+    const auto mode = config ? config->desktopAdultMode() : AdultContentMode::Hide;
+    const bool unlocked = config && config->desktopAdultModesUnlocked();
+    const QSignalBlocker blocker(adultModeCombo_);
+    adultModeCombo_->setCurrentIndex(adultModeCombo_->findData(static_cast<int>(mode)));
+    adultModeCombo_->setVisible(unlocked);
+    adultModeUnlock_->setEnabled(config && !unlocked);
+    if (adultMode_ == mode)
+        return;
+    adultMode_ = mode;
+    libraryWidget_->setAdultContentMode(mode);
+    if (!currentSearchQuery_.isEmpty())
+        performSearch(currentSearchQuery_, false);
+}
+
+void MainWindow::performSearch(const QString& query, bool foreground)
 {
     if (query.trimmed().isEmpty())
         return;
@@ -1063,12 +1152,13 @@ void MainWindow::performSearch(const QString& query)
     pendingRemoteResults_.clear();
     const QString dhtHash = SearchService::extractInfoHash(query);
     // Remember what the user searched for (a no-op while history is disabled).
-    if (app_->searchHistory())
+    if (foreground && app_->searchHistory())
         app_->searchHistory()->add(query);
     qInfo() << "Search started:" << query.left(50) << (query.length() > 50 ? "..." : "");
     showStatusMessage(tr("🔍 Searching..."), 2000);
 
-    tabWidget->setCurrentIndex(0); // switch to Search Results
+    if (foreground)
+        tabWidget->setCurrentIndex(0); // switch to Search Results
 
     // Map the sort combo selection onto the request.
     const QString sortData = sortComboBox->currentData().toString();
@@ -1087,7 +1177,7 @@ void MainWindow::performSearch(const QString& query)
     req.limit = 50;
     req.sort = sort;
     req.descending = sortData.endsWith("desc");
-    req.safeSearch = safeSearchCheckBox->isChecked();
+    req.adultMode = adultMode_;
     req.fuzzy = fuzzySearchCheckBox->isChecked();
     req.contentType = typeComboBox->currentData().toString();
 
@@ -1098,29 +1188,34 @@ void MainWindow::performSearch(const QString& query)
     req.filesMax = filters.filesMax;
 
     searchResultModel->clearResults();
-    onDetailsPanelCloseRequested();
+    if (tabWidget->currentWidget() == resultsTableView->parentWidget())
+        onDetailsPanelCloseRequested();
     if (app_->peerApi())
-        app_->peerApi()->requestSearch(searchId, req);
+        app_->peerApi()->requestSearch(dhtHash.isEmpty() ? searchId : QString(), req);
 
     const auto mode = dhtHash.isEmpty() ? SearchService::Mode::Both : SearchService::Mode::Torrents;
     if (!app_->search()->searchAsync(this, req, mode, SearchService::Lane::Desktop,
-            [this, searchId, dhtHash](SearchService::Results found) {
+            [this, searchId, dhtHash, req](SearchService::Results found) {
                 if (currentSearchId_ != searchId)
                     return;
-                const bool missedHash = found.torrents.isEmpty() && !dhtHash.isEmpty();
                 found.torrents.append(std::move(found.files));
                 searchResultModel->addResults(found.torrents);
                 showStatusMessage(tr("✅ Found %n torrent(s)", nullptr, searchResultsFilter_->rowCount()), 3000);
-                if (!missedHash || !app_->api())
+                if (!found.hashMayFetch)
+                    return;
+                if (app_->peerApi())
+                    app_->peerApi()->requestSearch(searchId, req);
+                if (!app_->api())
                     return;
                 QPointer<MainWindow> self(this);
-                app_->api()->call("torrent.get", { { "hash", dhtHash }, { "files", true } },
-                    [self, searchId](const Result& result) {
+                app_->api()->call("torrent.get", { { "hash", dhtHash }, { "files", true },
+                    { "adultMode", rats::domain::adultContentModeKey(req.adultMode) } },
+                    [self, searchId, req](const Result& result) {
                         if (!self || !result.ok() || self->currentSearchId_ != searchId)
                             return;
                         SearchHit hit;
                         hit.torrent = codec::torrentFromJson(result.data().toObject());
-                        if (hit.torrent.isValid()) {
+                        if (self->torrentVisibleForSearch(hit.torrent) && SearchService::matchesFilters(req, hit.torrent)) {
                             self->searchResultModel->addResult(hit);
                             self->showStatusMessage(tr("✅ Found torrent via DHT"), 3000);
                         }
@@ -1194,7 +1289,8 @@ void MainWindow::dragEnterEvent(QDragEnterEvent* event)
 {
     if (event->mimeData()->hasUrls()) {
         for (const QUrl& url : event->mimeData()->urls()) {
-            if (url.isLocalFile() && url.toLocalFile().endsWith(".torrent", Qt::CaseInsensitive)) {
+            if (url.isLocalFile() && (url.toLocalFile().endsWith(".torrent", Qt::CaseInsensitive)
+                    || QFileInfo(url.toLocalFile()).isDir())) {
                 event->acceptProposedAction();
                 return;
             }
@@ -1210,44 +1306,26 @@ void MainWindow::dropEvent(QDropEvent* event)
         return;
     }
 
-    QStringList torrentFiles;
+    QStringList paths;
+    bool includesDirectory = false;
     for (const QUrl& url : event->mimeData()->urls()) {
-        if (url.isLocalFile()) {
-            QString filePath = url.toLocalFile();
-            if (filePath.endsWith(".torrent", Qt::CaseInsensitive))
-                torrentFiles.append(filePath);
-        }
+        if (!url.isLocalFile())
+            continue;
+        const QString path = url.toLocalFile();
+        const bool directory = QFileInfo(path).isDir();
+        if (directory || path.endsWith(".torrent", Qt::CaseInsensitive))
+            paths.append(path);
+        includesDirectory |= directory;
     }
 
-    if (torrentFiles.isEmpty()) {
+    if (paths.isEmpty() || showRunningTorrentImport()) {
         event->ignore();
         return;
     }
 
     event->acceptProposedAction();
 
-    for (const QString& filePath : torrentFiles) {
-        if (!app_->api())
-            continue;
-        app_->api()->call(
-            "torrent.import", QJsonObject { { "file", filePath } }, [this, filePath](const Result& response) {
-                if (response.ok()) {
-                    QJsonObject data = response.data().toObject();
-                    QString name = data["name"].toString();
-                    bool alreadyExists = data["alreadyExists"].toBool();
-                    showStatusMessage(
-                        alreadyExists ? tr("Already indexed: %1").arg(name) : tr("Added: %1").arg(name), 2000);
-                    // Auto-favorite imported torrents.
-                    Torrent t = codec::torrentFromJson(data);
-                    if (t.isValid())
-                        addToFavorites(t);
-                } else {
-                    qWarning() << "Failed to add torrent file:" << filePath << "-" << response.error();
-                }
-            });
-    }
-
-    showStatusMessage(tr("Processing %n torrent file(s)...", nullptr, static_cast<int>(torrentFiles.size())), 3000);
+    showTorrentFileImport(std::move(paths), includesDirectory);
 }
 
 // ============================================================================
@@ -1304,7 +1382,8 @@ void MainWindow::refreshSearchHistory()
 
 void MainWindow::showSearchHistoryPopup()
 {
-    if (!searchCompleter || searchHistoryModel->rowCount() == 0)
+    if (!searchCompleter || !searchLineEdit->hasFocus() || !searchLineEdit->text().isEmpty()
+        || searchHistoryModel->rowCount() == 0)
         return;
     searchCompleter->setCompletionPrefix(QString());
     searchCompleter->complete();
@@ -1413,51 +1492,94 @@ void MainWindow::onTabChanged(int index)
 void MainWindow::onDetailsPanelCloseRequested()
 {
     ++filesRequestId_;
+    if (app_ && app_->search())
+        app_->search()->cancelDetails();
     detailsPanel->hide();
+    detailsPanel->clear();
     filesWidget->clear();
     filesWidget->hide();
     resultsTableView->clearSelection();
 }
 
+bool MainWindow::isFilteredTorrentView() const
+{
+    return tabWidget->currentWidget() == libraryWidget_ || tabWidget->currentWidget() == resultsTableView->parentWidget();
+}
+
+bool MainWindow::torrentVisibleForSearch(const Torrent& torrent) const
+{
+    return torrent.isValid() && !app_->torrents()->isExcluded(torrent.hash)
+        && rats::domain::allowsAdultContentMode(adultMode_, torrent.contentCategory);
+}
+
 void MainWindow::showTorrentDetails(const Torrent& torrent, const QString& peerId)
 {
+    if (app_ && app_->torrents()->isExcluded(torrent.hash))
+        return;
+    const bool filterDetails = isFilteredTorrentView();
+    if (filterDetails && !torrentVisibleForSearch(torrent)) {
+        onDetailsPanelCloseRequested();
+        return;
+    }
     const quint64 requestId = ++filesRequestId_;
-    detailsPanel->setTorrent(torrent);
+    auto* search = app_ ? app_->search() : nullptr;
+    if (search)
+        search->cancelDetails();
+    const auto mode = filterDetails ? adultMode_ : AdultContentMode::All;
+    detailsPanel->setTorrent(torrent, mode);
     detailsPanel->show();
 
     filesWidget->setTorrent(torrent);
     filesWidget->show();
     verticalSplitter->setSizes(filesSplitterSizes_);
-    if (filesWidget->hasCompleteFiles(torrent.files) || !app_ || !app_->api())
+    if (filesWidget->hasCompleteFiles(torrent.files) || !search || !app_->api())
         return;
 
     filesWidget->setStatus(tr("Loading complete file list..."));
     QPointer<MainWindow> self(this);
-    app_->api()->call("torrent.get",
-        QJsonObject { { "hash", torrent.hash }, { "files", true }, { "peer", peerId } },
-        [self, requestId, hash = torrent.hash, expected = torrent.files](const Result& result) {
-            if (!self || self->filesRequestId_ != requestId || !self->detailsPanel->isVisible()
-                || self->detailsPanel->currentHash() != hash)
-                return;
-            const Torrent fetched = result.ok() ? codec::torrentFromJson(result.data().toObject()) : Torrent {};
-            if (!fetched.fileList.isEmpty() && fetched.hash == hash) {
-                self->filesWidget->setFiles(hash, fetched.name, fetched.fileList);
-                if (self->filesWidget->hasCompleteFiles(qMax(expected, fetched.files)))
+    const auto current = [self, requestId, hash = torrent.hash] {
+        return self && self->filesRequestId_ == requestId && self->detailsPanel->isVisible()
+            && self->detailsPanel->currentHash() == hash;
+    };
+    const auto unavailable = [self] {
+        self->filesWidget->setStatus(self->tr("Complete file list unavailable; select the torrent to retry."));
+    };
+    const auto showFiles = [self, hash = torrent.hash, expected = torrent.files, filterDetails](const Torrent& fetched) {
+        if (filterDetails && fetched.isValid() && !self->torrentVisibleForSearch(fetched)) {
+            self->onDetailsPanelCloseRequested();
+            return true;
+        }
+        if (!fetched.fileList.isEmpty() && fetched.hash == hash) {
+            self->filesWidget->setFiles(hash, fetched.name, fetched.fileList);
+            return self->filesWidget->hasCompleteFiles(qMax(expected, fetched.files));
+        }
+        return false;
+    };
+    const auto remote = [self, current, showFiles, unavailable, hash = torrent.hash, peerId, mode] {
+        self->app_->api()->call("torrent.get",
+            QJsonObject{{"hash", hash}, {"files", true}, {"peer", peerId}, {"adultMode", rats::domain::adultContentModeKey(mode)}},
+            [current, showFiles, unavailable](const Result& result) {
+                if (current() && (!result.ok() || !showFiles(codec::torrentFromJson(result.data().toObject()))))
+                    unavailable();
+            });
+    };
+    if (!search->getAsync(this, torrent.hash, true, SearchService::Lane::Details, mode,
+            [current, showFiles, remote, unavailable](SearchService::LookupResult local) {
+                if (!current() || (local.torrent && showFiles(*local.torrent)))
                     return;
-            }
-            self->filesWidget->setStatus(self->tr("Complete file list unavailable; select the torrent to retry."));
-        });
+                if (local.mayFetch)
+                    remote();
+                else
+                    unavailable();
+            }))
+        unavailable();
 }
 
 void MainWindow::openMagnetLink(const Torrent& torrent)
 {
+    if (app_ && (app_->torrents()->isExcluded(torrent.hash) || (isFilteredTorrentView() && !torrentVisibleForSearch(torrent))))
+        return;
     QDesktopServices::openUrl(QUrl(torrent.magnetLink()));
-}
-
-void MainWindow::addToFavorites(const Torrent& torrent)
-{
-    if (app_->favorites() && torrent.isValid())
-        app_->favorites()->add(torrent);
 }
 
 QVector<Torrent> MainWindow::selectedSearchTorrents() const
@@ -1465,7 +1587,7 @@ QVector<Torrent> MainWindow::selectedSearchTorrents() const
     QVector<Torrent> torrents;
     for (const auto& index : resultsTableView->selectionModel()->selectedRows()) {
         auto torrent = searchResultModel->getTorrent(searchResultsFilter_->mapToSource(index).row());
-        if (torrent.isValid())
+        if (torrentVisibleForSearch(torrent))
             torrents.append(std::move(torrent));
     }
     return torrents;
@@ -1551,14 +1673,29 @@ void MainWindow::showTorrentContextMenu(const QPoint& pos)
 
     const auto hit = searchResultModel->getHit(searchResultsFilter_->mapToSource(index).row());
     const Torrent& torrent = hit.torrent;
-    if (!torrent.isValid())
+    if (!torrentVisibleForSearch(torrent))
         return;
 
+    auto* selection = resultsTableView->selectionModel();
+    if (!selection->isSelected(index))
+        selection->setCurrentIndex(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
     QMenu contextMenu(this);
+    connect(app_->config(), &rats::app::ConfigStore::configChanged, &contextMenu, [&contextMenu](const QStringList& keys) {
+        if (keys.contains(QStringLiteral("desktopAdultMode")))
+            contextMenu.close();
+    });
     rats::ui::addTorrentActions(
-        &contextMenu, this, torrent, [this](const QString& message) { showStatusMessage(message, 2000); });
+        &contextMenu, this, torrent, [this](const QString& message) { showStatusMessage(message, 2000); },
+        [this, torrent] { return torrentVisibleForSearch(torrent); });
 
     contextMenu.addSeparator();
+
+    contextMenu.addAction(tr("Exclude selected torrents..."), this, [this] {
+        QStringList hashes;
+        for (const auto& torrent : selectedSearchTorrents())
+            hashes.append(torrent.hash);
+        TorrentLibraryWidget::confirmExclusion(this, app_->torrents(), hashes);
+    });
 
     // Favorites.
     if (app_->favorites()) {
@@ -1570,7 +1707,7 @@ void MainWindow::showTorrentContextMenu(const QPoint& pos)
         } else if (app_->favorites()->isFavorite(torrent.hash)) {
             QAction* removeFavAction = contextMenu.addAction(tr("★ Remove from Favorites"));
             connect(removeFavAction, &QAction::triggered, [this, torrent]() {
-                if (app_->favorites()->remove(torrent.hash))
+                if (torrentVisibleForSearch(torrent) && app_->favorites()->remove(torrent.hash))
                     showStatusMessage(tr("Removed from favorites"), 2000);
             });
         } else {
@@ -1594,6 +1731,8 @@ void MainWindow::showTorrentContextMenu(const QPoint& pos)
 
 void MainWindow::exportTorrentToFile(const Torrent& torrent)
 {
+    if (app_ && (app_->torrents()->isExcluded(torrent.hash) || (isFilteredTorrentView() && !torrentVisibleForSearch(torrent))))
+        return;
     if (!torrent.isValid())
         return;
     if (!app_->exporter()) {
@@ -1602,11 +1741,26 @@ void MainWindow::exportTorrentToFile(const Torrent& torrent)
     }
     // Async: TorrentExporter fetches metadata (BEP 9) if needed, caches the
     // .torrent, then fires exportReady → onExportReady prompts for a save path.
+    if (isFilteredTorrentView())
+        protectedExports_.insert(torrent.hash, torrent);
+    else
+        protectedExports_.remove(torrent.hash);
     app_->exporter()->requestExport(torrent.hash, torrent.name);
+}
+
+bool MainWindow::canFinishTorrentExport(const QString& hash) const
+{
+    const auto pending = protectedExports_.constFind(hash);
+    return !app_->torrents()->isExcluded(hash)
+        && (pending == protectedExports_.cend() || torrentVisibleForSearch(*pending));
 }
 
 void MainWindow::onExportReady(const QString& hash, const QString& name, const QString& cachePath)
 {
+    const bool visible = canFinishTorrentExport(hash);
+    protectedExports_.remove(hash);
+    if (!visible)
+        return;
     // Build a readable default filename from the torrent name.
     QString suggested = name.trimmed();
     static const QRegularExpression illegal(R"([<>:"/\\|?*\x00-\x1f])");
@@ -1728,6 +1882,8 @@ void MainWindow::updateNetworkStatus()
 
 void MainWindow::onTorrentIndexed(const Torrent& torrent)
 {
+    if (app_->torrents()->isExcluded(torrent.hash))
+        return;
     showStatusMessage(tr("📥 Indexed: %1").arg(torrent.name), 2000);
     // The torrent count follows the repository's statisticsChanged signal, and
     // tracker checks are driven by TrackerService (wired inside Application), so
@@ -1752,7 +1908,9 @@ void MainWindow::showSettings()
 
     if (dialog.exec() == QDialog::Accepted) {
         qInfo() << "Settings saved by user";
-        if (dialog.needsRestart()) {
+        if (dialog.migrateNowRequested()) {
+            emit dataMigrationRequested();
+        } else if (dialog.needsRestart()) {
             QMessageBox::information(this, tr("Restart Required"),
                 tr("Some changes (network ports or data directory) will take effect "
                    "after restarting the "
@@ -1917,43 +2075,54 @@ void MainWindow::showChangelog()
 
 void MainWindow::addTorrentFile()
 {
-    qInfo() << "Add torrent file dialog opened";
-
-    QString filePath = QFileDialog::getOpenFileName(this, tr("Add Torrent File"),
+    if (showRunningTorrentImport())
+        return;
+    auto paths = QFileDialog::getOpenFileNames(this, tr("Select torrent files"),
         QStandardPaths::writableLocation(QStandardPaths::DownloadLocation),
-        tr("Torrent Files (*.torrent);;All Files (*)"));
+        tr("Torrent Files (*.torrent *.TORRENT);;All Files (*)"));
+    if (!paths.isEmpty())
+        showTorrentFileImport(std::move(paths), false);
+}
 
-    if (filePath.isEmpty())
+void MainWindow::addTorrentDirectory()
+{
+    if (showRunningTorrentImport())
         return;
+    const auto path = QFileDialog::getExistingDirectory(this, tr("Select a torrent folder"),
+        QStandardPaths::writableLocation(QStandardPaths::DownloadLocation), QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+    if (!path.isEmpty())
+        showTorrentFileImport({path}, true);
+}
 
-    if (!app_->api()) {
-        QMessageBox::warning(this, tr("Error"), tr("API not initialized"));
-        return;
+bool MainWindow::showRunningTorrentImport()
+{
+    if (!app_->fileImporter()->busy())
+        return false;
+    if (fileImportDialog_) {
+        fileImportDialog_->show();
+        fileImportDialog_->raise();
+        fileImportDialog_->activateWindow();
     }
+    return true;
+}
 
-    app_->api()->call("torrent.import", QJsonObject { { "file", filePath } }, [this, filePath](const Result& response) {
-        if (response.ok()) {
-            QJsonObject data = response.data().toObject();
-            QString name = data["name"].toString();
-            bool alreadyExists = data["alreadyExists"].toBool();
+void MainWindow::showTorrentFileImport(QStringList paths, bool includesDirectory)
+{
+    if (showRunningTorrentImport())
+        return;
+    if (fileImportDialog_)
+        fileImportDialog_->close();
+    fileImportDialog_ = new TorrentImportDialog(app_, std::move(paths), includesDirectory, this);
+    fileImportDialog_->show();
+}
 
-            showStatusMessage(
-                alreadyExists ? tr("Torrent already in index: %1").arg(name) : tr("Added to index: %1").arg(name),
-                3000);
-
-            Torrent t = codec::torrentFromJson(data);
-            if (t.isValid())
-                addToFavorites(t);
-
-            if (trayIcon && trayIcon->isVisible()) {
-                trayIcon->showMessage(tr("Torrent Added"), tr("%1 has been added to the search index").arg(name),
-                    QSystemTrayIcon::Information, 3000);
-            }
-        } else {
-            qWarning() << "Failed to add torrent file:" << filePath << "-" << response.error();
-            QMessageBox::warning(this, tr("Error"), tr("Failed to add torrent file:\n%1").arg(response.error()));
-        }
-    });
+void MainWindow::addMagnetLinks()
+{
+    if (!magnetImportDialog_)
+        magnetImportDialog_ = new TorrentImportDialog(app_, this);
+    magnetImportDialog_->show();
+    magnetImportDialog_->raise();
+    magnetImportDialog_->activateWindow();
 }
 
 void MainWindow::createTorrent()

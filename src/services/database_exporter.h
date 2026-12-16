@@ -46,7 +46,8 @@ public:
     // Write every torrent to `path`. A cancelled run removes the partial file and
     // returns ok == false with an empty error.
     Result run(
-        const QString& path, const dump::Header& header, const CancelToken& cancel, const ProgressFn& onProgress);
+        const QString& path, const dump::Header& header, const CancelToken& cancel, const ProgressFn& onProgress,
+        bool visibleOnly = false);
 
 private:
     data::TorrentRepository* repository_;

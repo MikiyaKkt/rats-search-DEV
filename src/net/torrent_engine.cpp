@@ -2,6 +2,8 @@
 #include <QJsonArray>
 
 #include "net/p2p_transport.h"
+#include "net/librats_convert.h"
+#include "common/infohash.h"
 
 // librats' EventBus exposes a method named emit(), and its BitTorrent headers use
 // `emit`, `slots` and `signals` as ordinary identifiers — all of which collide
@@ -15,6 +17,7 @@
 #undef signals
 #ifdef RATS_SEARCH_FEATURES
 #include "librats/bittorrent/client.h"
+#include "librats/bittorrent/magnet_uri.h"
 #include "librats/bittorrent/torrent.h"
 #include "librats/bittorrent/torrent_creator.h"
 #include "librats/bittorrent/torrent_info.h"
@@ -26,9 +29,15 @@
 #pragma pop_macro("emit")
 
 #include <QDebug>
+#include <QCoreApplication>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QTemporaryDir>
+#include <QUrl>
+#include <QUrlQuery>
+#include <chrono>
 #include <optional>
 #include <system_error>
 
@@ -118,6 +127,87 @@ QByteArray assembleTorrentFile(const bt::TorrentInfo& info)
     }
     return buildTorrentBytes(infoDict, trackers);
 }
+
+struct MagnetMetadataRequest : std::enable_shared_from_this<MagnetMetadataRequest> {
+    using Status = TorrentEngine::MetadataStatus;
+    using Clock = std::chrono::steady_clock;
+
+    MagnetMetadataRequest(bt::Client* engine, const bt::InfoHash& infoHash, TorrentEngine::MetadataCancel cancelled,
+        TorrentEngine::MetadataCallback onCompleted, int timeoutMs)
+        : client(engine), hash(infoHash), cancel(std::move(cancelled)), completed(std::move(onCompleted)),
+          deadline(Clock::now() + std::chrono::milliseconds(timeoutMs)) {}
+
+    void start(const std::string& uri)
+    {
+        if (cancel->load()) {
+            finish(Status::Cancelled);
+            return;
+        }
+        if (!client->get_torrent(hash)) {
+            scratch = std::make_unique<QTemporaryDir>(QDir::temp().filePath(QStringLiteral("rats-magnet-XXXXXX")));
+            if (!scratch->isValid()) {
+                finish(Status::Failed);
+                return;
+            }
+            bt::CreateOptions options;
+            options.mode = bt::StartMode::MetadataOnly;
+            options.verify_existing = false;
+            const auto created = client->create_magnet(uri, scratch->path().toStdString(), options);
+            auto* torrent = created.applied ? client->get_torrent(hash) : nullptr;
+            if (!torrent) {
+                finish(Status::Failed);
+                return;
+            }
+            owned = torrent->lifetime_token();
+        }
+        poll();
+    }
+
+    void poll()
+    {
+        if (cancel->load()) {
+            finish(Status::Cancelled);
+            return;
+        }
+        auto* torrent = client->get_torrent(hash);
+        if (!torrent) {
+            finish(Status::Failed);
+            return;
+        }
+        if (torrent->has_metadata()) {
+            const auto& info = torrent->torrent_info();
+            if (info.is_valid() && info.info_hash() == hash) {
+                finish(Status::Ready, toDomainTorrent(QString::fromStdString(info.info_hash_hex()), info));
+            } else {
+                finish(Status::Failed);
+            }
+            return;
+        }
+        if (Clock::now() >= deadline) {
+            finish(Status::Timeout);
+            return;
+        }
+        client->reactor().schedule(std::chrono::milliseconds(100), [self = shared_from_this()] { self->poll(); });
+    }
+
+    void finish(Status status, domain::Torrent torrent = {})
+    {
+        // An existing download can satisfy the lookup, but only this request's
+        // own temporary torrent can be removed.
+        if (const auto token = owned.lock(); token && token->load(std::memory_order_acquire))
+            client->remove_torrent(hash);
+        scratch.reset();
+        completed(status, std::move(torrent));
+    }
+
+    bt::Client* client;
+    bt::InfoHash hash;
+    TorrentEngine::MetadataCancel cancel;
+    TorrentEngine::MetadataCallback completed;
+    Clock::time_point deadline;
+    std::weak_ptr<std::atomic_bool> owned;
+    std::unique_ptr<QTemporaryDir> scratch;
+};
 } // namespace
 #endif
 
@@ -265,12 +355,27 @@ bool TorrentEngine::addMagnetResumed(const QString& hash, const QString& savePat
 #endif
 }
 
-TorrentMetadata TorrentEngine::readTorrentFile(const QString& torrentFile) const
+TorrentMetadata TorrentEngine::readTorrentFile(const QString& torrentFile, qint64 maximumBytes, QString* error) const
 {
     TorrentMetadata meta;
 #ifdef RATS_SEARCH_FEATURES
     // Pure parse — thread-safe and free of any reactor-owned Torrent object.
-    auto info = bt::TorrentInfo::from_file(torrentFile.toStdString());
+    QFile file(torrentFile);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error)
+            *error = file.errorString();
+        return meta;
+    }
+    const QByteArray bytes = maximumBytes < 0 ? file.readAll() : file.read(maximumBytes + 1);
+    if (file.error() != QFileDevice::NoError || (maximumBytes >= 0 && bytes.size() > maximumBytes)) {
+        if (error)
+            *error = file.error() != QFileDevice::NoError ? file.errorString()
+                : QCoreApplication::translate("TorrentEngine", "Torrent file exceeds the %1 MiB import limit.")
+                      .arg(maximumBytes / (1024 * 1024));
+        return meta;
+    }
+    const auto* begin = reinterpret_cast<const std::uint8_t*>(bytes.constData());
+    auto info = bt::TorrentInfo::from_bytes({begin, begin + bytes.size()});
     if (!info || !info->is_valid()) {
         return meta;
     }
@@ -288,6 +393,8 @@ TorrentMetadata TorrentEngine::readTorrentFile(const QString& torrentFile) const
     }
 #else
     Q_UNUSED(torrentFile);
+    Q_UNUSED(maximumBytes);
+    Q_UNUSED(error);
 #endif
     return meta;
 }
@@ -558,6 +665,80 @@ bool TorrentEngine::fetchTorrentFile(const QString& hash, TorrentFileCallback ca
     return true;
 #else
     Q_UNUSED(hash);
+    Q_UNUSED(callback);
+    Q_UNUSED(timeoutMs);
+    return false;
+#endif
+}
+
+TorrentEngine::Magnet TorrentEngine::parseMagnet(const QString& input)
+{
+    constexpr auto prefix = "magnet:?";
+    const auto link = input.trimmed();
+    if (!link.startsWith(QLatin1String(prefix), Qt::CaseInsensitive) || link.size() > 16384)
+        return {};
+
+    Magnet magnet;
+    bool hasV1Topic = false;
+    bool hasV2Topic = false;
+    const QUrlQuery query(link.mid(8));
+    for (const auto& [key, value] : query.queryItems(QUrl::FullyDecoded)) {
+        if (key.compare(QLatin1String("xt"), Qt::CaseInsensitive) == 0) {
+            if (value.startsWith(QLatin1String("urn:btmh:"), Qt::CaseInsensitive)) {
+                hasV2Topic = true;
+                continue;
+            }
+            if (!value.startsWith(QLatin1String("urn:btih:"), Qt::CaseInsensitive))
+                continue;
+            hasV1Topic = true;
+            const QString topic = value.mid(9);
+            QString hash;
+            if (infohash::isValid(topic))
+                hash = infohash::normalize(topic);
+#ifdef RATS_SEARCH_FEATURES
+            else if (topic.size() == 32) {
+                static const QRegularExpression base32(QStringLiteral("^[A-Z2-7]{32}$"), QRegularExpression::CaseInsensitiveOption);
+                if (base32.match(topic).hasMatch()) {
+                    if (const auto parsed = bt::MagnetUri::parse("magnet:?xt=urn:btih:" + topic.toStdString()))
+                        hash = QString::fromStdString(bt::to_hex(parsed->info_hash));
+                }
+            }
+#endif
+            if (hash.isEmpty() || hash == QString(40, u'0'))
+                continue;
+            if (!magnet.hash.isEmpty() && magnet.hash != hash)
+                return {};
+            magnet.hash = std::move(hash);
+        } else if (key.compare(QLatin1String("tr"), Qt::CaseInsensitive) == 0 && magnet.trackers.size() < MaximumMagnetTrackers) {
+            const QUrl tracker(value, QUrl::StrictMode);
+            if (tracker.isValid() && !tracker.host().isEmpty() && tracker.userInfo().isEmpty()
+                && (tracker.scheme() == QLatin1String("http") || (tracker.scheme() == QLatin1String("udp") && tracker.port() > 0))) {
+                const QString url = QString::fromLatin1(tracker.toEncoded(QUrl::RemoveFragment));
+                if (!magnet.trackers.contains(url))
+                    magnet.trackers.append(url);
+            }
+        }
+    }
+    magnet.v2Only = hasV2Topic && !hasV1Topic;
+    return magnet;
+}
+
+bool TorrentEngine::fetchMagnetMetadata(const Magnet& magnet, const MetadataCancel& cancel, MetadataCallback callback, int timeoutMs)
+{
+#ifdef RATS_SEARCH_FEATURES
+    auto* btClient = client();
+    const auto hash = toInfoHash(magnet.hash);
+    if (!isReady() || !btClient || !btClient->reactor().running() || !hash)
+        return false;
+    QByteArray uri = "magnet:?xt=urn:btih:" + magnet.hash.toLatin1();
+    for (const auto& tracker : magnet.trackers)
+        uri += "&tr=" + QUrl::toPercentEncoding(tracker);
+    auto request = std::make_shared<MagnetMetadataRequest>(btClient, *hash, cancel, std::move(callback), timeoutMs);
+    btClient->reactor().post([request, uri = uri.toStdString()] { request->start(uri); });
+    return true;
+#else
+    Q_UNUSED(magnet);
+    Q_UNUSED(cancel);
     Q_UNUSED(callback);
     Q_UNUSED(timeoutMs);
     return false;

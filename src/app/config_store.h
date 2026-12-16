@@ -3,6 +3,7 @@
 
 #include "services/filter_policy.h"
 #include "services/download_policy.h"
+#include "domain/content.h"
 
 #include <QJsonObject>
 #include <QObject>
@@ -206,17 +207,20 @@ public:
     int uiFontScale() const;
     void setUiFontScale(int percent);
 
-    // Search-time adult filter: hides the XXX category from search results. This
-    // is distinct from filters.adultFilter, which drops adult torrents at index
-    // time and so cannot be undone by toggling it back off.
-    bool safeSearch() const;
-    void setSafeSearch(bool enabled);
+    domain::AdultContentMode desktopAdultMode() const;
+    bool desktopAdultModesUnlocked() const;
+    bool unlockDesktopAdultModes();
+    bool setDesktopAdultMode(domain::AdultContentMode mode);
 
     // Whether user-initiated searches are remembered in app::SearchHistoryStore.
     // Turning it off stops new queries from being recorded; already-stored ones
     // stay until the user clears the history explicitly.
     bool searchHistoryEnabled() const;
     void setSearchHistoryEnabled(bool enabled);
+    static constexpr int kDefaultLibraryPageSize = 50;
+    static constexpr int kMaximumLibraryPageSize = 500;
+    int libraryPageSize() const;
+    bool setLibraryPageSize(int count);
 
     bool trayOnClose() const;
     void setTrayOnClose(bool enabled);
@@ -292,6 +296,7 @@ private:
     // Write without notifying — the shared core of setValue() and fromJson().
     // Returns true when the stored value actually changed.
     bool writeValue(const QString& key, const QVariant& value);
+    bool saveDesktopAdultContentSettings(domain::AdultContentMode mode);
 
     // Nested-aware JSON accessors. Dotted keys ("filters.maxFiles") address a
     // value inside a nested object; plain keys address the top level.

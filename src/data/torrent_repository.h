@@ -6,6 +6,7 @@
 
 #include <QHash>
 #include <QMutex>
+#include <QReadWriteLock>
 #include <QObject>
 #include <QSet>
 #include <QStringList>
@@ -50,7 +51,7 @@ public:
         QString sort; // user sort key ("seeders", "size", "added"); mapped to a
                       // safe column
         bool descending = true;
-        bool safeSearch = false;
+        domain::AdultContentMode adultMode = domain::AdultContentMode::All;
         bool fuzzy = false;
         QString contentType; // "video".."archive", or "application" (Software+Games)
         qint64 sizeMin = 0;
@@ -70,6 +71,12 @@ public:
 
     explicit TorrentRepository(Database* db, QObject* parent = nullptr);
     void closeCurrentThreadConnection();
+    bool loadExclusions(const QString& path);
+    bool isExcluded(const QString& hash) const;
+    QStringList excludedHashes() const;
+    QString exclusionFingerprint() const;
+    quint64 exclusionRevision() const { return exclusionRevision_.load(); }
+    bool setExcluded(const QStringList& hashes, bool excluded);
 
     // Load statistics from the existing tables. Call once after the database is
     // up. There are no id counters to restore: a row id is derived from the
@@ -135,7 +142,7 @@ public:
     //
     // Returns the number of rows written, which is what the statistics moved by.
     int addMany(const QVector<domain::Torrent>& torrents);
-    enum class PersistStatus { Inserted, Existing, Collision, Failed, Invalid, Duplicate };
+    enum class PersistStatus { Inserted, Existing, Collision, Failed, Invalid, Duplicate, Excluded };
     struct PersistItem {
         QString hash;
         PersistStatus status = PersistStatus::Failed;
@@ -155,16 +162,33 @@ public:
     QVector<domain::Torrent> recent(int limit = 10);
     QVector<domain::Torrent> top(const QString& type, const QString& time, int offset, int limit);
     QVector<domain::Torrent> random(int limit = 5, bool includeFiles = false);
+    enum class LibrarySort { Name, Size, Seeders, Leechers, Added };
+    struct LibraryQuery {
+        QString type;
+        int page = 1;
+        int pageSize = 50;
+        LibrarySort sort = LibrarySort::Added;
+        bool descending = true;
+        domain::AdultContentMode adultMode = domain::AdultContentMode::All;
+    };
+    struct LibraryPage {
+        QVector<domain::Torrent> torrents;
+        qint64 total = 0;
+        int page = 1;
+        int pageCount = 1;
+    };
+    std::optional<LibraryPage> browse(const LibraryQuery& query);
     // A page of all torrents ordered by id — used by maintenance sweeps.
     // Keyset ("seek") pagination: pass 0 to start, then the id of the last row
     // of the previous page. OFFSET paging cannot be used for a full sweep —
     // Manticore refuses any offset >= max_matches (1000 by default) with
     // "offset out of bounds", and rows deleted mid-sweep shift the remaining
     // ones into the offsets already consumed.
-    QVector<domain::Torrent> pageAfterId(qint64 afterId, int limit);
+    QVector<domain::Torrent> pageAfterId(qint64 afterId, int limit, bool visibleOnly = false, bool* ok = nullptr);
 
     // Files --------------------------------------------------------------------
     QVector<domain::File> filesOf(const QString& hash);
+    // Raw batch read for writers, migrations, and database dumps.
     QHash<QString, QVector<domain::File>> filesOf(const QStringList& hashes, bool* ok = nullptr);
 
     // Partial updates ----------------------------------------------------------
@@ -173,6 +197,7 @@ public:
     // and statistics. Used to backfill a copy that was indexed from metadata
     // before its file list was available. No-op (returns false) on empty input.
     bool updateFiles(const QString& hash, const QVector<domain::File>& files);
+    bool refreshMetadata(const domain::Torrent& metadata);
     bool mergeInfo(const QString& hash, const QJsonObject& info);
     bool updateClassification(const QString& hash, domain::ContentType type, domain::ContentCategory category);
 
@@ -228,6 +253,7 @@ public:
     std::optional<SearchReindexPage> reindexSearchPage(const QString& table, qint64 afterId, int limit);
 
 signals:
+    void exclusionsChanged();
     void torrentUpdated(const QString& hash);
     void statisticsChanged(qint64 torrents, qint64 files, qint64 totalSize);
 
@@ -243,10 +269,13 @@ private:
     QVariantMap torrentRow(const domain::Torrent& torrent);
     // Column map for one files row (the "\n"-joined path/size blobs).
     QVariantMap filesRow(const QString& hash, const QVector<domain::File>& files);
-    QVector<domain::Torrent> selectTorrents(const QString& sql, const QVariantList& params = {});
+    QVector<domain::Torrent> selectTorrents(const QString& sql, const QVariantList& params = {}, bool* ok = nullptr);
     QVector<domain::SearchHit> searchTorrentsStrict(const SearchQuery& query, bool stableWindow = false);
     QVector<domain::SearchHit> searchWithFuzzy(const SearchQuery& query, bool files);
-    static void applySearchFilters(SelectQuery& builder, const SearchQuery& query);
+    void applySearchFilters(SelectQuery& builder, const SearchQuery& query) const;
+    QString exclusionFilter() const;
+    std::optional<QSet<qint64>> resolveExcludedIds(const QSet<QString>& hashes);
+    void forgetExcludedIds(const QVector<qint64>& ids);
 
     // Map a user-supplied sort key to a whitelisted column, or empty if unknown.
     static QString resolveSortColumn(const QString& key);
@@ -263,6 +292,12 @@ private:
     Statistics stats_;
     std::atomic<bool> statisticsDirty_ {false};
     QSet<QString> unconfirmedInserts_;
+    mutable QReadWriteLock exclusionsLock_;
+    QSet<QString> exclusions_;
+    QString exclusionsPath_;
+    QString exclusionFilter_;
+    QSet<qint64> excludedIds_;
+    std::atomic<quint64> exclusionRevision_{0};
 };
 
 } // namespace rats::data

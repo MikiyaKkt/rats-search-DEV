@@ -88,7 +88,8 @@ private:
 DatabaseExporter::DatabaseExporter(data::TorrentRepository* repository) : repository_(repository) { }
 
 DatabaseExporter::Result DatabaseExporter::run(
-    const QString& path, const dump::Header& header, const CancelToken& cancel, const ProgressFn& onProgress)
+    const QString& path, const dump::Header& header, const CancelToken& cancel, const ProgressFn& onProgress,
+    bool visibleOnly)
 {
     Result result;
     if (!repository_) {
@@ -134,9 +135,10 @@ DatabaseExporter::Result DatabaseExporter::run(
     // OFFSET sweep cannot walk past max_matches, and rows added mid-sweep shift
     // the offsets already consumed.
     qint64 afterId = 0;
+    bool readOk = true;
     while (!cancel.cancelled() && !writeFailed.load()) {
-        PageQueue::Page page = repository_->pageAfterId(afterId, kPageSize);
-        if (page.isEmpty())
+        PageQueue::Page page = repository_->pageAfterId(afterId, kPageSize, visibleOnly, &readOk);
+        if (!readOk || page.isEmpty())
             break;
         afterId = page.last().id;
 
@@ -144,7 +146,9 @@ DatabaseExporter::Result DatabaseExporter::run(
         hashes.reserve(page.size());
         for (const domain::Torrent& t : page)
             hashes << t.hash;
-        const QHash<QString, QVector<domain::File>> files = repository_->filesOf(hashes);
+        const QHash<QString, QVector<domain::File>> files = repository_->filesOf(hashes, &readOk);
+        if (!readOk)
+            break;
         for (domain::Torrent& t : page)
             t.fileList = files.value(t.hash);
 
@@ -155,7 +159,7 @@ DatabaseExporter::Result DatabaseExporter::run(
     }
 
     queue.finish();
-    if (cancel.cancelled())
+    if (cancel.cancelled() || !readOk)
         queue.close(); // unblock a serialiser parked on an empty queue
     serialiser.join();
 
@@ -165,6 +169,11 @@ DatabaseExporter::Result DatabaseExporter::run(
         writer.abort();
         result.ok = false;
         return result; // cancellation is not an error; the caller knows it asked
+    }
+    if (!readOk) {
+        writer.abort();
+        result.error = tr("Could not read the torrent index for export.");
+        return result;
     }
     if (writeFailed.load() || !writer.finish(&error)) {
         writer.abort();

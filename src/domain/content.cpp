@@ -2,6 +2,37 @@
 
 namespace rats::domain {
 
+QString adultContentModeKey(AdultContentMode mode)
+{
+    switch (mode) {
+    case AdultContentMode::Hide: return QStringLiteral("hide");
+    case AdultContentMode::All: return QStringLiteral("all");
+    case AdultContentMode::Only: return QStringLiteral("only");
+    }
+    return {};
+}
+
+std::optional<AdultContentMode> adultContentModeFromString(const QString& value)
+{
+    if (value == QLatin1String("hide"))
+        return AdultContentMode::Hide;
+    if (value == QLatin1String("all"))
+        return AdultContentMode::All;
+    if (value == QLatin1String("only"))
+        return AdultContentMode::Only;
+    return std::nullopt;
+}
+
+bool allowsAdultContentMode(AdultContentMode mode, ContentCategory category)
+{
+    switch (mode) {
+    case AdultContentMode::All: return true;
+    case AdultContentMode::Only: return category == ContentCategory::XXX;
+    case AdultContentMode::Hide: return category != ContentCategory::XXX;
+    }
+    return false;
+}
+
 QString toString(ContentType type)
 {
     switch (type) {

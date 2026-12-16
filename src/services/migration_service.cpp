@@ -811,7 +811,7 @@ void MigrationService::recategorizeTorrents()
             const int oldTypeId = row["contenttype"].toInt();
             const int oldCategoryId = row["contentcategory"].toInt();
 
-            const QVector<domain::File> files = repository_->filesOf(hash);
+            const auto files = repository_->filesOf(QStringList{hash}).value(hash);
             if (!files.isEmpty()) {
                 const domain::Classification classification = domain::ContentClassifier::classify(name, files);
                 const int newTypeId = domain::toId(classification.type);

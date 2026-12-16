@@ -77,7 +77,7 @@ void TestDatabaseSnapshot::testCommitPublishesAndSurvivesReload()
 {
     DatabaseSnapshot snapshot(dir_.path());
     QVERIFY(writeTemporary(snapshot, 4096));
-    QVERIFY(snapshot.commit(1000));
+    QVERIFY(snapshot.commit(1000, nullptr, QStringLiteral("test-exclusion-fingerprint"), 5000));
 
     QVERIFY(snapshot.info().valid);
     QCOMPARE(snapshot.info().torrents, 1000LL);
@@ -92,8 +92,10 @@ void TestDatabaseSnapshot::testCommitPublishesAndSurvivesReload()
     reloaded.load();
     QVERIFY(reloaded.info().valid);
     QCOMPARE(reloaded.info().torrents, 1000LL);
+    QCOMPARE(reloaded.info().sourceTorrents, 5000LL);
+    QCOMPARE(reloaded.info().exclusionFingerprint, QStringLiteral("test-exclusion-fingerprint"));
     QCOMPARE(reloaded.info().bytes, 4096LL);
-    QVERIFY(reloaded.isFresh(1000));
+    QVERIFY(reloaded.isFresh(5000));
 }
 
 void TestDatabaseSnapshot::testCommitWithoutATemporaryFails()

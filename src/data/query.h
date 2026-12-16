@@ -105,9 +105,9 @@ public:
     SelectQuery& whereInIds(const QString& column, const QVector<qint64>& values);
     SelectQuery& whereRaw(const QString& condition); // trusted numeric fragment
     SelectQuery& orderBy(const QString& column, bool descending);
-    SelectQuery& withStableOrder();
-    SelectQuery& limit(int offset, int count);
-    SelectQuery& maxMatches(int count);
+    SelectQuery& withStableOrder(bool ascending = true);
+    SelectQuery& limit(qint64 offset, int count);
+    SelectQuery& maxMatches(qint64 count);
     SelectQuery& maxQueryTime(int milliseconds);
 
     QString build() const;
@@ -119,7 +119,7 @@ private:
     QString orderClause_;
     QString limitClause_;
     bool disableKeywordExpansion_ = false;
-    int maxMatches_ = 0;
+    qint64 maxMatches_ = 0;
     int maxQueryTime_ = 0;
 };
 

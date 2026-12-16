@@ -45,6 +45,7 @@ domain::PeerStats PeerRegistry::ourStats() const
     s.peersConnected = transport_->peerCount();
     s.databaseSharing = ourDatabaseSharing_;
     s.searchProtocol = domain::PeerStats::kSearchProtocol;
+    s.adultSearchModes = true;
     return s;
 }
 

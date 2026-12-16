@@ -6,7 +6,10 @@
 #include <QStringList>
 #include <QVector>
 #include "common/download_status.h"
+#include "domain/torrent.h"
+#include <atomic>
 #include <functional>
+#include <memory>
 
 namespace librats {
 class Bittorrent;
@@ -115,7 +118,7 @@ public:
     // downloaded pieces and, if embedded, the metadata).
     bool addMagnetResumed(const QString& hash, const QString& savePath);
     // Parse a .torrent file (pure; no side effects). valid=false on failure.
-    TorrentMetadata readTorrentFile(const QString& torrentFile) const;
+    TorrentMetadata readTorrentFile(const QString& torrentFile, qint64 maximumBytes = -1, QString* error = nullptr) const;
     // Parse a .torrent file and hand it to librats. false on parse or add error.
     bool addTorrentFile(const QString& torrentFile, const QString& savePath);
 
@@ -131,6 +134,21 @@ public:
     // exactly once. Returns false synchronously when BitTorrent is unavailable, in
     // which case the callback is NOT invoked.
     bool fetchTorrentFile(const QString& hash, TorrentFileCallback callback, int timeoutMs = 60000);
+
+    struct Magnet {
+        QString hash;
+        QStringList trackers;
+        bool v2Only = false;
+    };
+    enum class MetadataStatus { Ready, Timeout, Failed, Cancelled };
+    using MetadataCancel = std::shared_ptr<std::atomic_bool>;
+    using MetadataCallback = std::function<void(MetadataStatus, domain::Torrent)>;
+    static constexpr int MaximumMagnetTrackers = 16;
+    static Magnet parseMagnet(const QString& link);
+    // Starts metadata discovery with the magnet's trackers and the active DHT.
+    // The callback runs on the reactor. False means the engine is unavailable.
+    bool fetchMagnetMetadata(const Magnet& magnet, const MetadataCancel& cancel, MetadataCallback callback,
+        int timeoutMs = 60000);
 
     // --- Lifecycle ----------------------------------------------------------
     virtual void pause(const QString& hash);

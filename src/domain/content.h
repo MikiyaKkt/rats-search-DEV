@@ -2,6 +2,7 @@
 #define RATS_DOMAIN_CONTENT_H
 
 #include <QString>
+#include <optional>
 
 namespace rats::domain {
 
@@ -33,6 +34,12 @@ enum class ContentCategory {
     Game = 9,
     XXX = 100,
 };
+
+enum class AdultContentMode { Hide, All, Only };
+
+QString adultContentModeKey(AdultContentMode mode);
+std::optional<AdultContentMode> adultContentModeFromString(const QString& value);
+bool allowsAdultContentMode(AdultContentMode mode, ContentCategory category);
 
 // String <-> enum conversion. The strings are the canonical wire/JSON names
 // (lower-case, e.g. "video", "movie"). Unknown/empty maps to the Unknown enum.

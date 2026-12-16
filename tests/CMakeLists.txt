@@ -99,6 +99,9 @@ target_compile_definitions(test_download_ui PRIVATE RATS_SOURCE_DIR="${CMAKE_SOU
 add_custom_target(download_test_translations DEPENDS ${QM_FILES})
 add_dependencies(test_download_ui download_test_translations)
 set_tests_properties(test_download_ui PROPERTIES ENVIRONMENT "QT_ASSUME_STDERR_HAS_CONSOLE=1;QT_QPA_PLATFORM=offscreen")
+add_rats_test(test_adult_mode_unlock ${CMAKE_SOURCE_DIR}/src/ui/adultmodeunlockgesture.cpp)
+target_link_libraries(test_adult_mode_unlock PRIVATE Qt6::Widgets)
+set_tests_properties(test_adult_mode_unlock PROPERTIES ENVIRONMENT "QT_ASSUME_STDERR_HAS_CONSOLE=1;QT_QPA_PLATFORM=offscreen")
 if(WIN32)
     add_executable(download_package_smoke download_package_smoke.cpp)
     target_link_libraries(download_package_smoke PRIVATE Qt6::Test ratscore)
@@ -201,7 +204,7 @@ endif()
 # Custom target to run all tests
 add_custom_target(check
     COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
-    DEPENDS test_domain test_query test_search_results test_favorites_store test_data_relocation test_infohash test_utf8_download_paths test_download_metrics test_performance_metrics test_crawler_metrics test_download_policy test_download_s1 test_download_s3 test_download_ui test_download_creation test_download_errors test_update_service
+    DEPENDS test_domain test_query test_search_results test_favorites_store test_data_relocation test_infohash test_utf8_download_paths test_download_metrics test_performance_metrics test_crawler_metrics test_download_policy test_download_s1 test_download_s3 test_download_ui test_adult_mode_unlock test_download_creation test_download_errors test_update_service
             test_config_store test_filter_policy test_content_classifier test_manticore_queries test_peer_search
             test_manticore_maintenance
             test_database_dump

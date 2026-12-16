@@ -29,12 +29,15 @@ public:
     explicit Manticore(const QString& dataDirectory, QObject* parent = nullptr);
     ~Manticore();
     static bool hasLiveDaemon(const QString& dataDirectory);
+    // A migration caller must hold the profile lock. Windows may leave a
+    // detached searchd behind after an older application has exited.
+    static void stopDetachedProfileDaemon(const QString& dataDirectory);
 
     /**
      * @brief Start the Manticore Search daemon
      * @return true if started successfully or already running
      */
-    bool start();
+    bool start(bool allowBinlogRecovery = true);
 
     /**
      * @brief Stop the Manticore Search daemon

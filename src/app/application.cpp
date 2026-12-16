@@ -26,6 +26,7 @@
 #include "services/filter_policy.h"
 #include "services/indexing_service.h"
 #include "services/crawler_pipeline.h"
+#include "services/magnet_importer.h"
 #include "services/migration_service.h"
 #include "services/p2p_store.h"
 #include "services/peer_registry.h"
@@ -33,6 +34,7 @@
 #include "services/search_service.h"
 #include "services/torrent_creator.h"
 #include "services/torrent_exporter.h"
+#include "services/torrent_file_importer.h"
 #include "services/tracker_service.h"
 #include "services/update_service.h"
 #include "services/voting_service.h"
@@ -67,6 +69,8 @@ struct Application::Private {
     // Services
     std::unique_ptr<service::FilterPolicy> filter;
     std::unique_ptr<service::IndexingService> indexing;
+    std::unique_ptr<service::TorrentFileImporter> fileImporter;
+    std::unique_ptr<service::MagnetImporter> magnetImporter;
     std::unique_ptr<service::CrawlerPipeline> crawlerPipeline;
     std::unique_ptr<service::SearchService> search;
     std::unique_ptr<service::PeerRegistry> peers;
@@ -140,6 +144,11 @@ Application::Application(Options options, QObject* parent) : QObject(parent), d_
     // --- Services ---------------------------------------------------------
     d_->filter = std::make_unique<service::FilterPolicy>();
     d_->indexing = std::make_unique<service::IndexingService>(d_->torrents.get(), d_->filter.get());
+    d_->fileImporter = std::make_unique<service::TorrentFileImporter>(d_->engine.get(), d_->indexing.get(), d_->torrents.get());
+    d_->magnetImporter = std::make_unique<service::MagnetImporter>(d_->torrents.get(), d_->indexing.get(),
+        [engine = d_->engine.get()](const auto& magnet, const auto& cancel, auto callback) {
+            return engine->fetchMagnetMetadata(magnet, cancel, std::move(callback));
+        });
     d_->crawlerPipeline = std::make_unique<service::CrawlerPipeline>(d_->torrents.get(), d_->manticore.get());
     d_->search = std::make_unique<service::SearchService>(d_->torrents.get());
     d_->peers = std::make_unique<service::PeerRegistry>(d_->transport.get(), d_->options.clientVersion);
@@ -276,7 +285,7 @@ void Application::wireSignals()
         [](const QString& code) { TranslationManager::instance().setLanguage(code); });
 }
 
-bool Application::start()
+bool Application::start(bool allowDatabaseRecovery)
 {
     if(!d_->configValid){qCritical()<<"[Application] configuration requires recovery; refusing to start with fallback download limits";return false;}
     if (d_->running)
@@ -285,7 +294,7 @@ bool Application::start()
     qInfo() << "[Application] starting (dataDir:" << d_->options.dataDirectory << "headless:" << d_->options.headless
             << ")";
 
-    if (!d_->manticore->start() || !d_->manticore->waitForReady()) {
+    if (!d_->manticore->start(allowDatabaseRecovery) || !d_->manticore->waitForReady()) {
         qCritical() << "[Application] database failed to start";
         return false;
     }
@@ -308,6 +317,11 @@ bool Application::start()
                       "continuing startup";
     }
 
+    if (!d_->torrents->loadExclusions(d_->options.dataDirectory + QStringLiteral("/excluded-torrents.txt"))) {
+        qCritical() << "[Application] could not load excluded-torrents.txt";
+        d_->manticore->stop();
+        return false;
+    }
     d_->feed->load();
     d_->search->startAsync();
     d_->peerApi->startBackground();
@@ -342,6 +356,8 @@ void Application::stop()
     qInfo() << "[Application] stopping";
 
     d_->apiServer->stop();
+    d_->fileImporter->stop();
+    d_->magnetImporter->stop();
     d_->search->stopAsync();
     d_->peerApi->stopBackground();
     // Stop the crawler (the source of new torrents) and the tracker scrapers early
@@ -401,6 +417,16 @@ net::Crawler* Application::crawler() const
 service::IndexingService* Application::indexing() const
 {
     return d_->indexing.get();
+}
+
+service::TorrentFileImporter* Application::fileImporter() const
+{
+    return d_->fileImporter.get();
+}
+
+service::MagnetImporter* Application::magnetImporter() const
+{
+    return d_->magnetImporter.get();
 }
 service::SearchService* Application::search() const
 {

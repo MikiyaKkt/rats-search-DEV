@@ -257,6 +257,8 @@ private:
         QFuture<void> worker;
         qint64 processed = 0;
         qint64 total = 0;
+        QString exclusionFingerprint;
+        quint64 exclusionRevision = 0;
     };
     using SnapshotPtr = std::shared_ptr<SnapshotJob>;
 

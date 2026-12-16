@@ -2,6 +2,8 @@
 #include "searchresultmodel.h"
 #include "torrentitemdelegate.h"
 #include "torrentmenu.h"
+#include "app/application.h"
+#include "data/torrent_repository.h"
 
 #include <QHeaderView>
 #include <QMenu>
@@ -64,6 +66,8 @@ void TorrentTableWidget::setupTable()
 void TorrentTableWidget::setApplication(rats::app::Application* app)
 {
     app_ = app;
+    if (app_)
+        connect(app_->torrents(), &rats::data::TorrentRepository::exclusionsChanged, this, [this] { refresh(); });
     onApplicationSet();
 }
 
@@ -112,7 +116,7 @@ void TorrentTableWidget::handleSelectionRow(const QModelIndex& current)
 {
     if (current.isValid()) {
         rats::domain::Torrent torrent = model_->getTorrent(current.row());
-        bool valid = torrent.isValid();
+        const bool valid = torrentVisible(torrent);
         onSelectionChanged(torrent, valid);
         if (valid) {
             emit torrentSelected(torrent);
@@ -126,7 +130,7 @@ void TorrentTableWidget::handleDoubleClicked(const QModelIndex& index)
 {
     if (index.isValid()) {
         rats::domain::Torrent torrent = model_->getTorrent(index.row());
-        if (torrent.isValid()) {
+        if (torrentVisible(torrent)) {
             emit torrentDoubleClicked(torrent);
         }
     }
@@ -142,7 +146,7 @@ void TorrentTableWidget::handleContextMenu(const QPoint& pos)
         selection->setCurrentIndex(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
 
     rats::domain::Torrent torrent = model_->getTorrent(index.row());
-    if (!torrent.isValid())
+    if (!torrentVisible(torrent))
         return;
 
     QMenu* menu = buildContextMenu(torrent);
@@ -155,12 +159,20 @@ void TorrentTableWidget::handleContextMenu(const QPoint& pos)
 QMenu* TorrentTableWidget::buildContextMenu(const rats::domain::Torrent& torrent)
 {
     QMenu* menu = new QMenu(this);
-    rats::ui::addTorrentActions(menu, this, torrent);
+    rats::ui::addTorrentActions(menu, this, torrent, {}, [this, torrent] { return torrentVisible(torrent); });
 
     menu->addSeparator();
 
     QAction* exportAction = menu->addAction(tr("💾 Export to .torrent file..."));
-    connect(exportAction, &QAction::triggered, this, [this, torrent]() { emit exportTorrentRequested(torrent); });
+    connect(exportAction, &QAction::triggered, this, [this, torrent]() {
+        if (torrentVisible(torrent))
+            emit exportTorrentRequested(torrent);
+    });
 
     return menu;
+}
+
+bool TorrentTableWidget::torrentVisible(const rats::domain::Torrent& torrent) const
+{
+    return torrent.isValid() && (!app_ || !app_->torrents()->isExcluded(torrent.hash));
 }

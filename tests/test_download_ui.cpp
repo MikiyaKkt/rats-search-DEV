@@ -11,7 +11,9 @@
 #include <QRegularExpression>
 #include <QTableWidget>
 #include <QTranslator>
+#include <QTreeView>
 #include <QTreeWidget>
+#include <QTimer>
 using namespace download_test;
 
 class TestDownloadUi:public QObject {
@@ -23,16 +25,49 @@ private slots:
             { { "folder/one.txt", 1 }, { "folder/sub/two.txt", 2 }, { "three.txt", 3 } });
         QVERIFY(widget.hasCompleteFiles(3));
         QVERIFY(!widget.hasCompleteFiles(4));
-        auto* tree = widget.findChild<QTreeWidget*>();
+        auto* tree = widget.findChild<QTreeView*>();
         QVERIFY(tree);
-        int leaves = 0;
-        for (QTreeWidgetItemIterator it(tree); *it; ++it)
-            if ((*it)->childCount() == 0) ++leaves;
-        QCOMPARE(leaves, 3);
+        auto* model = tree->model();
+        QTRY_COMPARE(model->rowCount(), 2);
+        const auto folder = model->index(0, 0);
+        const auto subfolder = model->index(0, 0, folder);
+        QCOMPARE(model->index(0, 0, subfolder).data(Qt::ToolTipRole).toString(), QStringLiteral("two.txt"));
+        QCOMPARE(model->index(1, 0, folder).data(Qt::ToolTipRole).toString(), QStringLiteral("one.txt"));
+        QCOMPARE(model->index(1, 0).data(Qt::ToolTipRole).toString(), QStringLiteral("three.txt"));
         widget.clear();
         QVERIFY(!widget.hasFiles());
         QVERIFY(!widget.hasCompleteFiles(3));
-        QCOMPARE(tree->topLevelItemCount(), 0);
+        QCOMPARE(model->rowCount(), 0);
+    }
+    void largeFilePanelLoadsRowsOnDemandAndDropsOldSelections() {
+        TorrentFilesWidget widget;
+        auto* model = widget.findChild<QTreeView*>()->model();
+        QVector<rats::domain::File> files;
+        for (int i = 0; i < 50000; ++i)
+            files.append({QStringLiteral("large/folder/file-%1.txt").arg(i, 6, 10, QLatin1Char('0')), i + 1});
+
+        bool timerFired = false;
+        QTimer::singleShot(0, this, [&] { timerFired = true; });
+        widget.setFiles(QString(40, 'a'), "large", files);
+        QCOMPARE(model->rowCount(), 0);
+        QTRY_COMPARE(model->rowCount(), 1);
+        QVERIFY(timerFired);
+        const auto root = model->index(0, 0);
+        const auto folder = model->index(0, 0, root);
+        const int initialRows = model->rowCount(folder);
+        QVERIFY(initialRows > 0 && initialRows < files.size());
+        QVERIFY(model->canFetchMore(folder));
+        model->fetchMore(folder);
+        QVERIFY(model->rowCount(folder) > initialRows);
+        QCOMPARE(model->index(initialRows, 0, folder).data(Qt::UserRole).toInt(), initialRows);
+
+        widget.setFiles(QString(40, 'b'), "large", files);
+        widget.clear();
+        widget.setFiles(QString(40, 'c'), "new", {{QStringLiteral("new.txt"), 42}});
+        QTRY_COMPARE(model->rowCount(), 1);
+        QCOMPARE(model->index(0, 0).data(Qt::ToolTipRole).toString(), QStringLiteral("new.txt"));
+        QTest::qWait(30);
+        QCOMPARE(model->index(0, 0).data(Qt::ToolTipRole).toString(), QStringLiteral("new.txt"));
     }
     void allDownloadSettingsHaveCompiledTranslations() {
         QMap<QString,QString> sections;

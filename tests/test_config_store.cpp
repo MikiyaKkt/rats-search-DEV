@@ -8,6 +8,7 @@
 #include <QtTest>
 
 using rats::app::ConfigStore;
+using rats::domain::AdultContentMode;
 
 // ConfigStore is the only write path for settings, and Application::applyConfig()
 // hangs off configChanged(). These tests pin that contract: every successful
@@ -30,6 +31,10 @@ private slots:
     void languageAndDarkMode_haveDedicatedSignals();
     void uiFont_defaultsAndClamping();
     void saveThenLoad_roundTrips();
+    void desktopAdultMode_defaultsAndMigration();
+    void desktopAdultMode_unlockAndPersist();
+    void desktopAdultMode_failedSaveLeavesSettingsUnchanged();
+    void libraryPageSize_persistsAndClamps();
     void spiderLimits_defaultsClampAndNotify();
     void spiderLimits_legacyAndMalformedLoad();
     void spiderLimits_apiAppliesToServicesAndStats();
@@ -46,6 +51,24 @@ void TestConfigStore::init()
     QVERIFY(dir_->isValid());
     path_ = dir_->path() + "/rats.json";
     config_ = new ConfigStore(path_);
+}
+
+void TestConfigStore::libraryPageSize_persistsAndClamps()
+{
+    QCOMPARE(config_->libraryPageSize(), 50);
+    QSignalSpy changed(config_, &ConfigStore::configChanged);
+    QVERIFY(config_->setLibraryPageSize(73));
+    QCOMPARE(changed.size(), 1);
+    QCOMPARE(changed.first().first().toStringList(), QStringList{"libraryPageSize"});
+    QVERIFY(config_->setLibraryPageSize(73));
+    QCOMPARE(changed.size(), 1);
+    ConfigStore reloaded(path_);
+    QVERIFY(reloaded.load());
+    QCOMPARE(reloaded.libraryPageSize(), 73);
+    QVERIFY(reloaded.setLibraryPageSize(501));
+    QCOMPARE(reloaded.libraryPageSize(), 500);
+    QVERIFY(reloaded.setLibraryPageSize(0));
+    QCOMPARE(reloaded.libraryPageSize(), 1);
 }
 
 void TestConfigStore::spiderLimits_defaultsClampAndNotify()
@@ -236,6 +259,75 @@ void TestConfigStore::saveThenLoad_roundTrips()
     QVERIFY(reloaded.load());
     QCOMPARE(reloaded.filtersSizeMin(), 1024LL);
     QCOMPARE(reloaded.downloadPath(), QStringLiteral("/tmp/rats-downloads"));
+}
+
+void TestConfigStore::desktopAdultMode_defaultsAndMigration()
+{
+    QVERIFY(config_->load());
+    QVERIFY(!config_->desktopAdultModesUnlocked());
+    QCOMPARE(config_->desktopAdultMode(), AdultContentMode::Hide);
+    const QList<QByteArray> profiles{
+        R"({"safeSearch":true})", R"({"safeSearch":false})", R"({})",
+        R"({"desktopAdultMode":"only"})", R"({"desktopAdultModesUnlocked":false,"desktopAdultMode":"all"})",
+        R"({"desktopAdultModesUnlocked":"true","desktopAdultMode":"only"})",
+        R"({"desktopAdultModesUnlocked":1,"desktopAdultMode":"all"})"};
+    QFile file(path_);
+    for (const auto& profile : profiles) {
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(file.write(profile), profile.size());
+        file.close();
+        QVERIFY(config_->load());
+        QVERIFY(!config_->desktopAdultModesUnlocked());
+        QCOMPARE(config_->desktopAdultMode(), AdultContentMode::Hide);
+        QCOMPARE(config_->toJson().value("desktopAdultMode").toString(), QStringLiteral("hide"));
+    }
+    for (const auto& mode : {QByteArray("123"), QByteArray("\"invalid\""), QByteArray("null")}) {
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const auto profile = "{\"desktopAdultModesUnlocked\":true,\"desktopAdultMode\":" + mode + "}";
+        QCOMPARE(file.write(profile), profile.size());
+        file.close();
+        QVERIFY(config_->load());
+        QVERIFY(config_->desktopAdultModesUnlocked());
+        QCOMPARE(config_->desktopAdultMode(), AdultContentMode::Hide);
+    }
+}
+
+void TestConfigStore::desktopAdultMode_unlockAndPersist()
+{
+    QVERIFY(!config_->setDesktopAdultMode(AdultContentMode::All));
+    const auto changedKeys = config_->fromJson({{"desktopAdultModesUnlocked", true}, {"desktopAdultMode", "all"},
+        {"desktopAdultMode.value", "only"}});
+    QVERIFY(changedKeys.isEmpty());
+    QSignalSpy changed(config_, &ConfigStore::configChanged);
+    QVERIFY(config_->unlockDesktopAdultModes());
+    QVERIFY(config_->desktopAdultModesUnlocked());
+    QCOMPARE(config_->desktopAdultMode(), AdultContentMode::Hide);
+    QCOMPARE(changed.takeFirst().first().toStringList(), QStringList{QStringLiteral("desktopAdultModesUnlocked")});
+
+    for (const auto mode : {AdultContentMode::All, AdultContentMode::Only, AdultContentMode::Hide}) {
+        QVERIFY(config_->setDesktopAdultMode(mode));
+        ConfigStore reopened(path_);
+        QVERIFY(reopened.load());
+        QVERIFY(reopened.desktopAdultModesUnlocked());
+        QCOMPARE(reopened.desktopAdultMode(), mode);
+        QCOMPARE(changed.takeFirst().first().toStringList(), QStringList{QStringLiteral("desktopAdultMode")});
+    }
+    QVERIFY(config_->unlockDesktopAdultModes());
+    QVERIFY(changed.isEmpty());
+    QVERIFY(QFile::remove(path_));
+    QVERIFY(config_->load());
+    QVERIFY(!config_->desktopAdultModesUnlocked());
+    QCOMPARE(config_->desktopAdultMode(), AdultContentMode::Hide);
+}
+
+void TestConfigStore::desktopAdultMode_failedSaveLeavesSettingsUnchanged()
+{
+    ConfigStore unavailable(dir_->path() + "/missing-profile/rats.json");
+    QSignalSpy changed(&unavailable, &ConfigStore::configChanged);
+    QVERIFY(!unavailable.unlockDesktopAdultModes());
+    QVERIFY(!unavailable.desktopAdultModesUnlocked());
+    QCOMPARE(unavailable.desktopAdultMode(), AdultContentMode::Hide);
+    QVERIFY(changed.isEmpty());
 }
 
 QTEST_MAIN(TestConfigStore)

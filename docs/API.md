@@ -161,7 +161,8 @@ GET http://localhost:8095/api/search.torrents?text=ubuntu&limit=10
 | `limit` | int | | `10` | Max results per page |
 | `orderBy` (or `sort`) | string | | | Field to order by |
 | `orderDesc` | bool | | `true` | Sort descending |
-| `safeSearch` | bool | | `false` | Enable safe-search filter |
+| `adultMode` | string | | | `hide` excludes adult torrents, `all` includes all categories, and `only` returns adult torrents. An explicit mode takes precedence over `safeSearch`. Other values return a parameter error. |
+| `safeSearch` | bool | | `false` | When `adultMode` is omitted, `true` selects `hide` and `false` selects `all`. |
 | `fuzzy` | bool | | `false` | Supplement normal results with one-edit matches |
 | `type` (or `contentType`) | string | | | Content type filter (e.g. `video`, `audio`, `pictures`, `books`, `software`, `games`, `archive`) |
 | `size` | object | | | Size filter in bytes, bounds inclusive: `{"min": 0, "max": 1000000000}`. `0` (or a missing key) leaves that bound unset |
@@ -169,11 +170,13 @@ GET http://localhost:8095/api/search.torrents?text=ubuntu&limit=10
 
 **Response** - `data` is an array of torrent objects (see [Torrent Object Format](#torrent-object-format)).
 
+The API resolves the content mode from each request. The saved desktop mode and search-bar unlock are desktop settings.
+
 Separate search terms with spaces to require all terms. Use straight double quotes or curly double quotes for a phrase, such as `"Ubuntu Linux"`. Words in a phrase must appear in order and next to each other after tokenization. The `*` wildcard works outside phrases on the torrent name index. An empty phrase or an unmatched quote returns an error.
 
 With `fuzzy=true`, the search may correct one unquoted word of 4 to 24 Unicode code points by inserting, deleting, or replacing one character. This covers English alphabet words and runs of Chinese, Japanese, Korean, or Thai text. Other conditions still apply. Normal results come first and fuzzy hits carry `"fuzzy": true`. Filtering and sorting are applied within each group before the combined result is paginated. Fuzzy matching has a bounded candidate set, so some possible corrections may be omitted.
 
-A bare 40-character Info Hash or a magnet link with a hexadecimal BitTorrent v1 hash is looked up by hash. If it has no local hit, the server attempts a DHT/BEP 9 metadata lookup. A DHT hit is indexed and returned with `"fromDHT": true`.
+A bare 40-character Info Hash or a magnet link with a hexadecimal BitTorrent v1 hash is looked up by hash. The server attempts DHT/BEP 9 metadata lookup for a hash missing from the local index. The server classifies metadata before applying the requested filters. A visible DHT hit is returned with `"fromDHT": true`. Locally excluded hashes stay hidden in every mode.
 
 ---
 
@@ -183,7 +186,7 @@ A bare 40-character Info Hash or a magnet link with a hexadecimal BitTorrent v1 
 GET http://localhost:8095/api/search.files?text=readme.txt&limit=10
 ```
 
-Uses the same search terms and phrases as `search.torrents`. The query must be longer than two characters, or contain a two-character Chinese, Japanese, Korean, or Thai term. The `type`, `safeSearch`, `size` and `files` filters apply to the torrent the matching file belongs to.
+Uses the same search terms and phrases as `search.torrents`. The query must be longer than two characters, or contain a two-character Chinese, Japanese, Korean, or Thai term. The `type`, `adultMode`, `safeSearch`, `size` and `files` filters apply to the torrent the matching file belongs to.
 
 All search conditions must match the same file path. The result includes each matching torrent once. Sorting and pagination apply to the matched torrents after filtering. Equal sort values are ordered by the index row ID.
 
@@ -301,6 +304,7 @@ GET http://localhost:8095/api/torrent.get?hash=29ebe63feb8be91b6dcff02bacc562d9a
 |-----------|------|----------|---------|-------------|
 | `hash` | string | yes | | 40-character hex info hash |
 | `files` | bool | | `false` | Include the file list (`files_list`) |
+| `adultMode` | string | | | Apply the same content modes as `search.torrents`. If omitted, `safeSearch` selects the mode and defaults to `false`. |
 | `peer` | string | | | Peer id that offered this torrent in a remote search hit. When `files=true` and the file list isn't available locally, it is fetched from this peer (and cloned into the local index). |
 
 **Response** - a single torrent object. If the torrent is currently downloading, a `download` object (progress/paused state) is attached.

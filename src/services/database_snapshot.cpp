@@ -112,28 +112,30 @@ void DatabaseSnapshot::load()
     info_.valid = true;
     info_.fileName = fileName;
     info_.torrents = obj["torrents"].toVariant().toLongLong();
+    info_.sourceTorrents = obj.contains("sourceTorrents") ? obj["sourceTorrents"].toVariant().toLongLong() : info_.torrents;
     info_.bytes = dump.size();
     info_.created = QDateTime::fromString(obj["created"].toString(), Qt::ISODate);
+    info_.exclusionFingerprint = obj["exclusionFingerprint"].toString();
     qInfo() << "[DatabaseSnapshot] loaded" << info_.fileName << "-" << info_.torrents << "torrents," << info_.bytes
             << "bytes, created" << info_.created.toString(Qt::ISODate);
 }
 
 bool DatabaseSnapshot::isFresh(qint64 torrents) const
 {
-    if (!info_.valid || info_.torrents <= 0)
+    if (!info_.valid || info_.sourceTorrents <= 0)
         return false;
     if (!info_.created.isValid())
         return false;
     if (info_.created.secsTo(QDateTime::currentDateTime()) > policy_.maxAgeSecs)
         return false;
 
-    const qint64 drift = qAbs(torrents - info_.torrents);
+    const qint64 drift = qAbs(torrents - info_.sourceTorrents);
     if (drift <= policy_.minDriftTorrents)
         return true;
-    return static_cast<double>(drift) / static_cast<double>(info_.torrents) <= policy_.maxDriftRatio;
+    return static_cast<double>(drift) / static_cast<double>(info_.sourceTorrents) <= policy_.maxDriftRatio;
 }
 
-bool DatabaseSnapshot::commit(qint64 torrents, QString* error)
+bool DatabaseSnapshot::commit(qint64 torrents, QString* error, const QString& exclusionFingerprint, qint64 sourceTorrents)
 {
     const QString temp = temporaryPath();
     if (!QFileInfo::exists(temp)) {
@@ -156,8 +158,10 @@ bool DatabaseSnapshot::commit(qint64 torrents, QString* error)
     info_.valid = true;
     info_.fileName = fileName;
     info_.torrents = torrents;
+    info_.sourceTorrents = sourceTorrents < 0 ? torrents : sourceTorrents;
     info_.bytes = QFileInfo(livePath).size();
     info_.created = QDateTime::currentDateTime();
+    info_.exclusionFingerprint = exclusionFingerprint;
     writeMetadata();
     qInfo() << "[DatabaseSnapshot] published" << fileName << "-" << info_.torrents << "torrents," << info_.bytes
             << "bytes";
@@ -202,8 +206,9 @@ void DatabaseSnapshot::writeMetadata() const
         return;
     }
     const QJsonObject obj { { "file", info_.fileName }, { "generation", static_cast<double>(generation_) },
-        { "torrents", static_cast<double>(info_.torrents) }, { "bytes", static_cast<double>(info_.bytes) },
-        { "created", info_.created.toString(Qt::ISODate) } };
+        { "torrents", static_cast<double>(info_.torrents) }, { "sourceTorrents", static_cast<double>(info_.sourceTorrents) },
+        { "bytes", static_cast<double>(info_.bytes) },
+        { "created", info_.created.toString(Qt::ISODate) }, { "exclusionFingerprint", info_.exclusionFingerprint } };
     meta.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
 }
 

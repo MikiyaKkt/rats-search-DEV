@@ -32,6 +32,8 @@ class SearchService;
 class DownloadService;
 class TorrentCreator;
 class TorrentExporter;
+class TorrentFileImporter;
+class MagnetImporter;
 class FeedService;
 class VotingService;
 class ReplicationService;
@@ -80,7 +82,7 @@ public:
 
     // Bring all subsystems up in dependency order. Returns false if a critical
     // subsystem (the database) fails. Idempotent.
-    bool start();
+    bool start(bool allowDatabaseRecovery = true);
     void stop();
 
     const Options& options() const;
@@ -99,6 +101,8 @@ public:
     service::DownloadService* downloads() const;
     service::TorrentCreator* creator() const;
     service::TorrentExporter* exporter() const;
+    service::TorrentFileImporter* fileImporter() const;
+    service::MagnetImporter* magnetImporter() const;
     service::FeedService* feed() const;
     service::VotingService* voting() const;
     service::ReplicationService* replication() const;

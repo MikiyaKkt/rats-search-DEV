@@ -20,11 +20,7 @@
 #include <cerrno>
 
 #ifdef Q_OS_WIN
-// windows.h must precede tlhelp32.h — the latter depends on types it declares.
-// The blank line keeps clang-format from sorting them back together.
 #include <windows.h>
-
-#include <tlhelp32.h>
 #else
 #include <signal.h>
 #endif
@@ -77,9 +73,14 @@ constexpr int kEventPumpBudgetMs = 10; // max time spent pumping the event loop 
 constexpr int kWindowsPidWarnMs = 5000; // warn if the PID file is missing this long into startup
 constexpr int kProgressLogIntervalSec = 5; // emit a "still waiting" log every N seconds
 
-// Helper: check whether a process is running by PID.
-bool isProcessRunning(qint64 pid)
+bool pidFileHasDaemon(const QString& path)
 {
+    QFile file(path);
+    if (!file.exists())
+        return false;
+    if (!file.open(QIODevice::ReadOnly))
+        return true; // Cannot safely verify that the database is offline.
+    const auto pid = file.read(64).trimmed().toLongLong();
     if (pid <= 0)
         return false;
 
@@ -88,8 +89,15 @@ bool isProcessRunning(qint64 pid)
     if (hProcess == NULL) {
         return GetLastError() == ERROR_ACCESS_DENIED;
     }
-    DWORD exitCode;
-    bool running = GetExitCodeProcess(hProcess, &exitCode) && exitCode == STILL_ACTIVE;
+    DWORD exitCode = 0;
+    bool running = !GetExitCodeProcess(hProcess, &exitCode) || exitCode == STILL_ACTIVE;
+    if (running) {
+        wchar_t executable[MAX_PATH] = {};
+        DWORD length = MAX_PATH;
+        if (QueryFullProcessImageNameW(hProcess, 0, executable, &length))
+            running = QFileInfo(QString::fromWCharArray(executable, length)).fileName()
+                .compare(QStringLiteral("searchd.exe"), Qt::CaseInsensitive) == 0;
+    }
     CloseHandle(hProcess);
     return running;
 #else
@@ -151,27 +159,20 @@ Manticore::~Manticore()
 
 bool Manticore::attachToExternalInstance(qint64 startupElapsedMs)
 {
-    // Check if an external instance is running via the PID file (fast check
-    // first).
-    if (!QFile::exists(pidFilePath_)) {
+    if (!pidFileHasDaemon(pidFilePath_))
         return false;
-    }
 
-    QFile pidFile(pidFilePath_);
-    if (!pidFile.open(QIODevice::ReadOnly)) {
+    QFile config(configPath_);
+    if (!config.open(QIODevice::ReadOnly))
         return false;
-    }
-
-    qint64 pid = pidFile.readAll().trimmed().toLongLong();
-    pidFile.close();
-
-    if (!isProcessRunning(pid)) {
+    static const QRegularExpression listener(QStringLiteral(R"(^\s*listen\s*=\s*127\.0\.0\.1:(\d+):mysql41\s*$)"),
+        QRegularExpression::MultilineOption);
+    const auto match = listener.match(QString::fromUtf8(config.readAll()));
+    const int existingPort = match.captured(1).toInt();
+    if (existingPort <= 0 || existingPort > 65535)
         return false;
-    }
 
-    qInfo() << "Found existing Manticore instance via PID file (pid:" << pid << ")";
-
-    // Verify it's responding with a quick timeout.
+    port_ = existingPort;
     if (!testConnection()) {
         return false;
     }
@@ -184,12 +185,64 @@ bool Manticore::attachToExternalInstance(qint64 startupElapsedMs)
 
 bool Manticore::hasLiveDaemon(const QString& dataDirectory)
 {
-    QFile pidFile(QDir(dataDirectory).filePath(QStringLiteral("searchd.pid")));
-    if (!pidFile.exists())
-        return false;
-    if (!pidFile.open(QIODevice::ReadOnly))
-        return true;
-    return isProcessRunning(pidFile.read(64).trimmed().toLongLong());
+    return pidFileHasDaemon(QDir(dataDirectory).filePath(QStringLiteral("searchd.pid")));
+}
+
+void Manticore::stopDetachedProfileDaemon(const QString& dataDirectory)
+{
+#ifdef Q_OS_WIN
+    Manticore daemon(dataDirectory);
+    QFile pidFile(daemon.pidFilePath_);
+    QFile config(daemon.configPath_);
+    if (!pidFile.open(QIODevice::ReadOnly) || !config.open(QIODevice::ReadOnly))
+        return;
+    const auto pid = pidFile.read(64).trimmed().toUInt();
+    if (!pid)
+        return;
+    const auto configText = QString::fromUtf8(config.readAll());
+    const auto configPath = [&](const QString& key) {
+        const QRegularExpression setting(QStringLiteral("^\\s*%1\\s*=\\s*([^\\r\\n]+)").arg(key),
+            QRegularExpression::MultilineOption);
+        const auto value = setting.match(configText).captured(1).trimmed();
+        return value.isEmpty() ? QString() : QDir::cleanPath(QDir(dataDirectory).absoluteFilePath(value));
+    };
+    if (configPath(QStringLiteral("pid_file")) != QDir::cleanPath(daemon.pidFilePath_)
+        || configPath(QStringLiteral("binlog_path")) != QDir::cleanPath(dataDirectory)
+        || !daemon.resolveSearchdPath())
+        return;
+
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (!process)
+        return;
+    wchar_t executable[32768];
+    DWORD length = sizeof(executable) / sizeof(*executable);
+    FILETIME created, exited, kernel, user;
+    DWORD exitCode = 0;
+    const auto pidWritten = QFileInfo(pidFile).lastModified();
+    bool verified = pidWritten.isValid() && GetExitCodeProcess(process, &exitCode) && exitCode == STILL_ACTIVE
+        && QueryFullProcessImageNameW(process, 0, executable, &length)
+        && QFileInfo(QString::fromWCharArray(executable, length)).fileName().compare(
+            QFileInfo(daemon.searchdPath_).fileName(), Qt::CaseInsensitive) == 0
+        && GetProcessTimes(process, &created, &exited, &kernel, &user);
+    if (verified) {
+        ULARGE_INTEGER ticks;
+        ticks.LowPart = created.dwLowDateTime;
+        ticks.HighPart = created.dwHighDateTime;
+        constexpr qint64 windowsEpochMilliseconds = 11644473600000LL;
+        verified = static_cast<qint64>(ticks.QuadPart / 10000) - windowsEpochMilliseconds <= pidWritten.toMSecsSinceEpoch();
+    }
+    pidFile.close();
+    config.close();
+    if (verified) {
+        qInfo() << "Requesting clean shutdown of detached searchd for profile migration" << dataDirectory << pid;
+        daemon.shutdownProcess();
+        if (WaitForSingleObject(process, kStopWaitTimeoutMs) != WAIT_OBJECT_0)
+            qWarning() << "Detached searchd is still exiting after stopwait:" << pid;
+    }
+    CloseHandle(process);
+#else
+    Q_UNUSED(dataDirectory);
+#endif
 }
 
 bool Manticore::resolveSearchdPath()
@@ -287,7 +340,7 @@ bool Manticore::launchSearchdProcess()
     return true;
 }
 
-bool Manticore::start()
+bool Manticore::start(bool allowBinlogRecovery)
 {
     if (status_ == Status::Running) {
         return true;
@@ -296,12 +349,17 @@ bool Manticore::start()
     QElapsedTimer startupTimer;
     startupTimer.start();
 
+    isExternalInstance_ = false;
     isWindowsDaemonMode_ = false;
     binlogResetDone_ = false;
 
     // Fast path: attach to an already-running external instance.
     if (attachToExternalInstance(startupTimer.elapsed())) {
         return true;
+    }
+    if (pidFileHasDaemon(pidFilePath_)) {
+        fail("The existing searchd process is still running and could not be reached");
+        return false;
     }
 
     // Find searchd executable FIRST (before the slow port/network checks).
@@ -348,7 +406,7 @@ bool Manticore::start()
     // any Manticore tool, so a corrupted one would otherwise wedge the app on
     // every launch forever. Drop it and start over — the RT tables come back
     // from their last flushed on-disk chunks, only the un-flushed tail is lost.
-    if (!ready && !binlogResetDone_ && binlogFailureReported()) {
+    if (!ready && allowBinlogRecovery && !binlogResetDone_ && binlogFailureReported()) {
         binlogResetDone_ = true;
         qWarning() << "Manticore failed to replay its binlog (corrupted); resetting it and retrying startup";
 
@@ -411,8 +469,12 @@ void Manticore::shutdownProcess()
         args << "--config" << searchdConfigArgument(stopProcess) << "--stopwait";
         qInfo() << "Executing stopwait:" << searchdPath_ << args;
         stopProcess.start(searchdPath_, args);
-        if (!stopProcess.waitForFinished(kStopWaitTimeoutMs)) {
+        if (!stopProcess.waitForStarted()) {
+            qWarning() << "Could not start stopwait:" << stopProcess.errorString();
+        } else if (!stopProcess.waitForFinished(kStopWaitTimeoutMs)) {
             qWarning() << "stopwait command timed out";
+            stopProcess.kill();
+            stopProcess.waitForFinished(kWindowsProcessCleanupTimeoutMs);
         } else {
             qInfo() << "stopwait finished with code" << stopProcess.exitCode();
         }

@@ -36,7 +36,8 @@ public:
     ~TorrentDetailsPanel();
 
     void setApplication(rats::app::Application* app);
-    void setTorrent(const rats::domain::Torrent& torrent);
+    void setTorrent(const rats::domain::Torrent& torrent,
+        rats::domain::AdultContentMode adultMode = rats::domain::AdultContentMode::All);
     void clear();
     QString currentHash() const { return currentHash_; }
 
@@ -137,7 +138,9 @@ private:
 
     // Current torrent data
     QString currentHash_;
+    quint64 summaryRequestId_ = 0;
     rats::domain::Torrent currentTorrent_;
+    rats::domain::AdultContentMode adultMode_ = rats::domain::AdultContentMode::All;
     bool isDownloading_ = false;
     bool hasVoted_ = false;
 };

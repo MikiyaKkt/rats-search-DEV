@@ -1,6 +1,8 @@
 #ifndef MAINWINDOW_H
 #define MAINWINDOW_H
 
+#include <QPointer>
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QHash>
@@ -23,6 +25,7 @@ class Application;
 
 // UI components
 class QLineEdit;
+class AdultModeUnlockGesture;
 class QPushButton;
 class QCompleter;
 class QStringListModel;
@@ -36,6 +39,8 @@ class QToolButton;
 class QSpinBox;
 class QDoubleSpinBox;
 class TopTorrentsWidget;
+class TorrentLibraryWidget;
+class TorrentImportDialog;
 class FeedWidget;
 class DownloadsWidget;
 class TorrentFilesWidget;
@@ -50,6 +55,9 @@ public:
     // MainWindow reaches every service through it and never owns/starts one.
     explicit MainWindow(rats::app::Application* app, QWidget* parent = nullptr);
     ~MainWindow();
+
+signals:
+    void dataMigrationRequested();
 
 public slots:
     /// Un-minimize, un-hide and focus the window (tray click, second launch).
@@ -88,7 +96,9 @@ private slots:
     void toggleWindowVisibility();
 
     // Torrent management slots
-    void addTorrentFile(); // Add .torrent file to search index
+    void addTorrentFile();
+    void addTorrentDirectory();
+    void addMagnetLinks();
     void createTorrent(); // Create torrent from file/directory and seed
     void exportDatabase(); // Write the whole index to a portable .ratsdb dump
     void importDatabase(); // Merge somebody else's .ratsdb dump into the index
@@ -122,7 +132,11 @@ private:
     void connectDetailsSignals();
     void connectServiceSignals(); // transport / repository / indexing / peers
     void connectPeerSignals(); // remote P2P results streamed into the UI
-    void performSearch(const QString& query);
+    void performSearch(const QString& query, bool foreground = true);
+    void syncDesktopAdultContent();
+    bool isFilteredTorrentView() const;
+    bool canFinishTorrentExport(const QString& hash) const;
+    bool torrentVisibleForSearch(const rats::domain::Torrent& torrent) const;
 
     // Size / file-count ranges from the "Filters" popup. 0 is "no bound" on
     // every field — the shape both TorrentRepository and the P2P wire expect.
@@ -192,7 +206,8 @@ private:
     // Background data-migration progress → status bar. Wired to
     // MigrationService::migrationProgress.
     void onMigrationProgress(const QString& migrationId, qint64 current, qint64 total);
-    void addToFavorites(const rats::domain::Torrent& torrent);
+    bool showRunningTorrentImport();
+    void showTorrentFileImport(QStringList paths, bool includesDirectory);
     void addSelectedSearchFavorites();
     QVector<rats::domain::Torrent> selectedSearchTorrents() const;
 
@@ -214,7 +229,9 @@ private:
     QPushButton* searchButton = nullptr;
     QComboBox* sortComboBox = nullptr;
     QComboBox* typeComboBox = nullptr;
-    QCheckBox* safeSearchCheckBox = nullptr;
+    AdultModeUnlockGesture* adultModeUnlock_ = nullptr;
+    QComboBox* adultModeCombo_ = nullptr;
+    rats::domain::AdultContentMode adultMode_ = rats::domain::AdultContentMode::Hide;
     QCheckBox* fuzzySearchCheckBox = nullptr;
     QCheckBox* hideFavoritesCheckBox = nullptr;
     QPushButton* addSelectedFavoritesButton = nullptr;
@@ -244,6 +261,9 @@ private:
 
     // Tab widgets
     TopTorrentsWidget* topTorrentsWidget = nullptr;
+    TorrentLibraryWidget* libraryWidget_ = nullptr;
+    QPointer<TorrentImportDialog> fileImportDialog_;
+    QPointer<TorrentImportDialog> magnetImportDialog_;
     FeedWidget* feedWidget = nullptr;
     DownloadsWidget* downloadsWidget = nullptr;
     ActivityWidget* activityWidget = nullptr;
@@ -272,6 +292,7 @@ private:
     QString currentSearchQuery_;
     QString currentSearchId_;
     quint64 filesRequestId_ = 0;
+    QHash<QString, rats::domain::Torrent> protectedExports_;
     qint64 cachedTorrentCount_ = 0; // Local torrent count (from statistics)
     qint64 cachedRemoteTorrentCount_ = 0; // Sum of torrents advertised by peers
     // Last torrent selected in each non-search tab, so switching tabs can

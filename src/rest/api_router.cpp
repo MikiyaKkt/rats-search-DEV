@@ -8,6 +8,7 @@
 #include "data/torrent_repository.h"
 #include "domain/peer.h"
 #include "domain/torrent_codec.h"
+#include "domain/content_classifier.h"
 #include "net/librats_convert.h"
 #include "net/crawler.h"
 #include "net/p2p_transport.h"
@@ -18,6 +19,7 @@
 #include "services/feed_service.h"
 #include "services/filter_policy.h"
 #include "services/indexing_service.h"
+#include "services/torrent_file_importer.h"
 #include "services/peer_registry.h"
 #include "services/search_service.h"
 #include "services/torrent_creator.h"
@@ -75,7 +77,14 @@ QStringList jsonToStringList(const QJsonValue& value)
     return list;
 }
 
-service::SearchService::Request buildSearchRequest(const QJsonObject& params)
+std::optional<domain::AdultContentMode> requestedAdultMode(const QJsonObject& params)
+{
+    if (params.contains("adultMode"))
+        return domain::adultContentModeFromString(params["adultMode"].toString());
+    return params["safeSearch"].toBool(false) ? domain::AdultContentMode::Hide : domain::AdultContentMode::All;
+}
+
+service::SearchService::Request buildSearchRequest(const QJsonObject& params, domain::AdultContentMode adultMode)
 {
     service::SearchService::Request req;
     req.query = queryText(params);
@@ -83,7 +92,7 @@ service::SearchService::Request buildSearchRequest(const QJsonObject& params)
     req.limit = params["limit"].toInt(10);
     req.sort = params.contains("sort") ? params["sort"].toString() : params["orderBy"].toString();
     req.descending = params["orderDesc"].toBool(true);
-    req.safeSearch = params["safeSearch"].toBool(false);
+    req.adultMode = adultMode;
     req.fuzzy = params["fuzzy"].toBool(false);
     req.contentType = params.contains("contentType") ? params["contentType"].toString() : params["type"].toString();
 
@@ -117,6 +126,7 @@ QJsonObject dhtTorrentJson(const domain::Torrent& torrent, bool includeFiles)
 // insert and the response happen there. Both search.torrents and torrent.get
 // share this one async source-combine.
 void dhtLookup(ApiRouter* ctx, app::Application* app, const QString& hash, bool includeFiles, bool asArray,
+    const service::SearchService::Request& request,
     const ResultCallback& respond)
 {
     auto miss = [asArray, respond]() {
@@ -125,6 +135,10 @@ void dhtLookup(ApiRouter* ctx, app::Application* app, const QString& hash, bool 
         else
             respond(Result::failure("Torrent not found"));
     };
+    if (app->torrents()->isExcluded(hash)) {
+        miss();
+        return;
+    }
 
 #ifdef RATS_SEARCH_FEATURES
     net::P2PTransport* transport = app->transport();
@@ -135,7 +149,7 @@ void dhtLookup(ApiRouter* ctx, app::Application* app, const QString& hash, bool 
     }
 
     bt->get_torrent_metadata(hash.toStdString(),
-        [ctx, app, hash, includeFiles, asArray, respond, miss](
+        [ctx, app, hash, includeFiles, asArray, request, respond, miss](
             const librats::bittorrent::TorrentInfo& info, bool success, const std::string& error) {
             Q_UNUSED(error);
             if (!success || !info.is_valid()) {
@@ -146,12 +160,26 @@ void dhtLookup(ApiRouter* ctx, app::Application* app, const QString& hash, bool 
             // Build the domain entity on this worker thread, then hop to the
             // router thread to touch the index and reply.
             domain::Torrent torrent = net::toDomainTorrent(hash, info);
+            domain::ContentClassifier::classify(torrent);
             QMetaObject::invokeMethod(
                 ctx,
-                [app, torrent, includeFiles, asArray, respond]() {
+                [app, torrent, includeFiles, asArray, request, respond, miss]() {
+                    if (app->torrents()->isExcluded(torrent.hash)) {
+                        miss();
+                        return;
+                    }
                     service::IndexingService::Result inserted = app->indexing()->insert(torrent);
+                    if (app->torrents()->isExcluded(torrent.hash)) {
+                        miss();
+                        return;
+                    }
                     const domain::Torrent& stored
                         = (inserted.success || inserted.alreadyExists) ? inserted.torrent : torrent;
+                    if (!domain::allowsAdultContentMode(request.adultMode, torrent.contentCategory)
+                        || !service::SearchService::matchesFilters(request, stored)) {
+                        miss();
+                        return;
+                    }
                     QJsonObject obj = dhtTorrentJson(stored, includeFiles);
                     if (asArray) {
                         QJsonArray arr;
@@ -168,6 +196,7 @@ void dhtLookup(ApiRouter* ctx, app::Application* app, const QString& hash, bool 
     Q_UNUSED(app);
     Q_UNUSED(hash);
     Q_UNUSED(includeFiles);
+    Q_UNUSED(request);
     miss();
 #endif
 }
@@ -180,11 +209,11 @@ void dhtLookup(ApiRouter* ctx, app::Application* app, const QString& hash, bool 
 // remote-only search hit into a full, locally-cloned torrent when the user opens
 // it — PeerApi already routes the incoming torrent_response through the index.
 void peerLookup(ApiRouter* ctx, app::Application* app, const QString& peerId, const QString& hash, bool includeFiles,
-    bool asArray, const ResultCallback& respond)
+    const service::SearchService::Request& request, const ResultCallback& respond)
 {
     peer::PeerApi* peerApi = app->peerApi();
     if (!peerApi || peerId.isEmpty()) {
-        dhtLookup(ctx, app, hash, includeFiles, asArray, respond);
+        dhtLookup(ctx, app, hash, includeFiles, false, request, respond);
         return;
     }
 
@@ -203,29 +232,39 @@ void peerLookup(ApiRouter* ctx, app::Application* app, const QString& peerId, co
         timer->stop();
         timer->deleteLater();
 
-        if (!matched) {
-            dhtLookup(ctx, app, hash, includeFiles, asArray, respond);
+        if (!matched || app->torrents()->isExcluded(hash)) {
+            dhtLookup(ctx, app, hash, includeFiles, false, request, respond);
             return;
         }
-        if (asArray)
-            respond(Result::success(QJsonArray { payload }));
-        else
-            respond(Result::success(payload));
+        respond(payload.isEmpty() ? Result::failure(QStringLiteral("Torrent not found")) : Result::success(payload));
     };
 
     *conn = QObject::connect(
         peerApi, &peer::PeerApi::remoteTorrentReceived, ctx, [=](const QString& h, const QJsonObject& data) {
-            if (h == hash) {
-                const auto torrent = domain::codec::torrentFromJson(data);
-                const bool complete = !includeFiles
-                    || (!torrent.fileList.isEmpty() && torrent.fileList.size() >= torrent.files);
-                finish(complete, data);
+            if (h != hash || data["peer"].toString() != peerId)
+                return;
+            auto torrent = domain::codec::torrentFromJson(data);
+            if (request.adultMode != domain::AdultContentMode::All) {
+                if (!domain::ContentClassifier::resolveRemoteCategory(torrent)) {
+                    finish(false, {});
+                    return;
+                }
+                if (!domain::allowsAdultContentMode(request.adultMode, torrent.contentCategory)) {
+                    finish(true, {});
+                    return;
+                }
             }
+            auto payload = data;
+            payload["contentCategory"] = domain::toString(torrent.contentCategory);
+            if (!includeFiles)
+                payload.remove("files_list");
+            const bool complete = !includeFiles || (!torrent.fileList.isEmpty() && torrent.fileList.size() >= torrent.files);
+            finish(complete, payload);
         });
     QObject::connect(timer, &QTimer::timeout, ctx, [=]() { finish(false, {}); });
 
     timer->start(15000);
-    peerApi->requestTorrent(peerId, hash, includeFiles);
+    peerApi->requestTorrent(peerId, hash, includeFiles || request.adultMode != domain::AdultContentMode::All);
 }
 
 } // namespace
@@ -277,6 +316,8 @@ void ApiRouter::wireEvents()
             emit event(QStringLiteral("filesReady"), QJsonObject { { "hash", hash }, { "files", files } });
         });
     connect(app_->indexing(), &service::IndexingService::torrentIndexed, this, [this](const domain::Torrent& torrent) {
+        if (app_->torrents()->isExcluded(torrent.hash))
+            return;
         emit event(
             QStringLiteral("torrentIndexed"), QJsonObject { { "hash", torrent.hash }, { "name", torrent.name } });
     });
@@ -349,7 +390,12 @@ void ApiRouter::registerMethods()
     // Search
     // -----------------------------------------------------------------------
     add("search.torrents", [this](const QJsonObject& params, const ResultCallback& respond) {
-        const service::SearchService::Request req = buildSearchRequest(params);
+        const auto adultMode = requestedAdultMode(params);
+        if (!adultMode) {
+            respond(Result::failure(tr("Invalid adultMode. Use hide, all, or only.")));
+            return;
+        }
+        const auto req = buildSearchRequest(params, *adultMode);
         if (const QString error = service::SearchService::queryError(req.query); !error.isEmpty()) {
             respond(Result::failure(error));
             return;
@@ -361,10 +407,9 @@ void ApiRouter::registerMethods()
         app_->searchHistory()->add(req.query);
         using service::SearchService;
         if (!app_->search()->searchAsync(this, req, SearchService::Mode::Torrents, SearchService::Lane::Api,
-                [this, query = req.query, respond](SearchService::Results found) {
-                    const QString dhtHash = SearchService::extractInfoHash(query);
-                    if (found.torrents.isEmpty() && !dhtHash.isEmpty()) {
-                        dhtLookup(this, app_, dhtHash, /*includeFiles*/ false, /*asArray*/ true, respond);
+                [this, req, respond](SearchService::Results found) {
+                    if (found.hashMayFetch) {
+                        dhtLookup(this, app_, SearchService::extractInfoHash(req.query), false, true, req, respond);
                         return;
                     }
                     QJsonArray results;
@@ -376,7 +421,12 @@ void ApiRouter::registerMethods()
     });
 
     add("search.files", [this](const QJsonObject& params, const ResultCallback& respond) {
-        const service::SearchService::Request req = buildSearchRequest(params);
+        const auto adultMode = requestedAdultMode(params);
+        if (!adultMode) {
+            respond(Result::failure(tr("Invalid adultMode. Use hide, all, or only.")));
+            return;
+        }
+        const auto req = buildSearchRequest(params, *adultMode);
         if (const QString error = service::SearchService::queryError(req.query, true); !error.isEmpty()) {
             respond(Result::failure(error));
             return;
@@ -456,19 +506,32 @@ void ApiRouter::registerMethods()
             return;
         }
         const bool includeFiles = params["files"].toBool(false);
+        const auto adultMode = requestedAdultMode(params);
+        if (!adultMode) {
+            respond(Result::failure(tr("Invalid adultMode. Use hide, all, or only.")));
+            return;
+        }
+        using service::SearchService;
+        SearchService::Request request;
+        request.adultMode = *adultMode;
         // Optional: the peer that offered this torrent in a remote search hit.
         const QString peerId = params["peer"].toString();
 
-        if (!app_->search()->getAsync(this, hash, includeFiles, service::SearchService::Lane::Api,
-                [this, peerId, hash, includeFiles, respond](std::optional<domain::Torrent> torrent) {
+        if (!app_->search()->getAsync(this, hash, includeFiles, SearchService::Lane::Api, *adultMode,
+                [this, peerId, hash, includeFiles, request, respond](SearchService::LookupResult local) {
+                    if (!local.mayFetch) {
+                        respond(Result::failure(QStringLiteral("Torrent not found")));
+                        return;
+                    }
+                    const auto& torrent = local.torrent;
                     const bool needRemoteFiles = includeFiles
                         && (!torrent || torrent->fileList.isEmpty() || torrent->fileList.size() < torrent->files);
                     if (needRemoteFiles && !peerId.isEmpty()) {
-                        peerLookup(this, app_, peerId, hash, includeFiles, /*asArray*/ false, respond);
+                        peerLookup(this, app_, peerId, hash, includeFiles, request, respond);
                         return;
                     }
                     if (!torrent || needRemoteFiles) {
-                        dhtLookup(this, app_, hash, includeFiles, /*asArray*/ false, respond);
+                        dhtLookup(this, app_, hash, includeFiles, false, request, respond);
                         return;
                     }
                     QJsonObject obj = domain::codec::toJson(*torrent, { includeFiles });
@@ -623,22 +686,13 @@ void ApiRouter::registerMethods()
             return;
         }
 
-        const net::TorrentMetadata meta = app_->engine()->readTorrentFile(file);
-        if (!meta.valid || !infohash::isValid(meta.hash)) {
+        auto torrent = service::TorrentFileImporter::readTorrent(*app_->engine(), file);
+        if (!torrent) {
             respond(Result::failure("Failed to parse torrent file"));
             return;
         }
 
-        domain::Torrent torrent;
-        torrent.hash = infohash::normalize(meta.hash);
-        torrent.name = meta.name;
-        torrent.size = meta.totalSize;
-        torrent.files = meta.files.size();
-        torrent.added = QDateTime::currentDateTime();
-        for (const net::EngineFile& f : meta.files)
-            torrent.fileList.append(domain::File { f.path, f.size });
-
-        const service::IndexingService::Result inserted = app_->indexing()->insert(torrent);
+        const service::IndexingService::Result inserted = app_->indexing()->insert(std::move(*torrent));
         if (!inserted.success && !inserted.alreadyExists) {
             respond(Result::failure(
                 inserted.error.isEmpty() ? QStringLiteral("Failed to import torrent") : inserted.error));

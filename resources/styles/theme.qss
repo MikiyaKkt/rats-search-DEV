@@ -1342,7 +1342,7 @@ QLabel#filesWidgetTitle {
     font-weight: 600;
 }
 
-QTreeWidget#filesTreeBottom {
+QTreeView#filesTreeBottom {
     font-size: 12px;
 }
 

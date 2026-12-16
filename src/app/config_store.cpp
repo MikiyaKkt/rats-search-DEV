@@ -109,7 +109,8 @@ void ConfigStore::setDefaults()
 
         // UI
         { "language", "en" }, { "darkMode", false }, { "uiFontFamily", "" }, { "uiFontScale", kDefaultUiFontScale },
-        { "safeSearch", false }, { "searchHistory", true }, { "trayOnClose", false }, { "trayOnMinimize", true },
+        { "safeSearch", false }, { "desktopAdultModesUnlocked", false }, { "desktopAdultMode", "hide" },
+        { "searchHistory", true }, { "libraryPageSize", kDefaultLibraryPageSize }, { "trayOnClose", false }, { "trayOnMinimize", true },
         { "startMinimized", false }, { "confirmExit", true }, { "checkUpdatesOnStartup", true },
 
         // Legal
@@ -125,6 +126,8 @@ bool ConfigStore::load()
     writable_=false;
     QFile file(configPath_);
     if (!file.exists()) {
+        config_["desktopAdultModesUnlocked"] = false;
+        config_["desktopAdultMode"] = domain::adultContentModeKey(domain::AdultContentMode::Hide);
         qInfo() << "Config file not found, using defaults:" << configPath_;
         writable_=true;
         return true;
@@ -156,6 +159,13 @@ bool ConfigStore::load()
             return false;
         }
     }
+    // Only the new, explicitly persisted keys can reopen the desktop selector.
+    // The old safeSearch=false was also the default on a fresh profile.
+    const bool unlocked = loaded.value("desktopAdultModesUnlocked").toBool(false);
+    const auto loadedMode = domain::adultContentModeFromString(loaded.value("desktopAdultMode").toString());
+    loaded["desktopAdultModesUnlocked"] = unlocked;
+    loaded["desktopAdultMode"] = domain::adultContentModeKey(unlocked ? loadedMode.value_or(domain::AdultContentMode::Hide)
+                                                                     : domain::AdultContentMode::Hide);
     for (auto it = loaded.begin(); it != loaded.end(); ++it) {
         if (it.value().isObject() && config_.value(it.key()).isObject()) {
             // Merge nested objects
@@ -544,13 +554,47 @@ void ConfigStore::setUiFontScale(int percent)
     setValue("uiFontScale", percent);
 }
 
-bool ConfigStore::safeSearch() const
+domain::AdultContentMode ConfigStore::desktopAdultMode() const
 {
-    return config_["safeSearch"].toBool(false);
+    if (!desktopAdultModesUnlocked())
+        return domain::AdultContentMode::Hide;
+    return domain::adultContentModeFromString(config_["desktopAdultMode"].toString()).value_or(domain::AdultContentMode::Hide);
 }
-void ConfigStore::setSafeSearch(bool enabled)
+
+bool ConfigStore::desktopAdultModesUnlocked() const
 {
-    setValue("safeSearch", enabled);
+    return config_["desktopAdultModesUnlocked"].toBool(false);
+}
+
+bool ConfigStore::unlockDesktopAdultModes()
+{
+    return desktopAdultModesUnlocked() || saveDesktopAdultContentSettings(domain::AdultContentMode::Hide);
+}
+
+bool ConfigStore::setDesktopAdultMode(domain::AdultContentMode mode)
+{
+    return desktopAdultModesUnlocked() && (desktopAdultMode() == mode || saveDesktopAdultContentSettings(mode));
+}
+
+bool ConfigStore::saveDesktopAdultContentSettings(domain::AdultContentMode mode)
+{
+    const auto value = domain::adultContentModeKey(mode);
+    if (value.isEmpty())
+        return false;
+    const auto previous = config_;
+    config_["desktopAdultModesUnlocked"] = true;
+    config_["desktopAdultMode"] = value;
+    if (!save()) {
+        config_ = previous;
+        return false;
+    }
+    QStringList changed;
+    for (const auto& key : {QStringLiteral("desktopAdultModesUnlocked"), QStringLiteral("desktopAdultMode")}) {
+        if (previous.value(key) != config_.value(key))
+            changed.append(key);
+    }
+    emit configChanged(changed);
+    return true;
 }
 
 bool ConfigStore::searchHistoryEnabled() const
@@ -560,6 +604,26 @@ bool ConfigStore::searchHistoryEnabled() const
 void ConfigStore::setSearchHistoryEnabled(bool enabled)
 {
     setValue("searchHistory", enabled);
+}
+
+int ConfigStore::libraryPageSize() const
+{
+    return qBound(1, config_["libraryPageSize"].toInt(kDefaultLibraryPageSize), kMaximumLibraryPageSize);
+}
+
+bool ConfigStore::setLibraryPageSize(int count)
+{
+    count = qBound(1, count, kMaximumLibraryPageSize);
+    if (count == libraryPageSize())
+        return true;
+    const QJsonValue previous = config_["libraryPageSize"];
+    config_["libraryPageSize"] = count;
+    if (!save()) {
+        config_["libraryPageSize"] = previous;
+        return false;
+    }
+    emit configChanged({QStringLiteral("libraryPageSize")});
+    return true;
 }
 
 bool ConfigStore::trayOnClose() const
@@ -681,6 +745,9 @@ QStringList ConfigStore::fromJson(const QJsonObject& options)
 
 bool ConfigStore::writeValue(const QString& key, const QVariant& value)
 {
+    if (key == QLatin1String("desktopAdultMode") || key.startsWith(QLatin1String("desktopAdultMode."))
+        || key == QLatin1String("desktopAdultModesUnlocked") || key.startsWith(QLatin1String("desktopAdultModesUnlocked.")))
+        return false;
     if (key == "downloadPolicy" || key.startsWith("downloadPolicy.")) {
         auto object = config_["downloadPolicy"].toObject();
         const auto json = QJsonValue::fromVariant(value);

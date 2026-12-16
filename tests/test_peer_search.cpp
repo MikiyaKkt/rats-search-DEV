@@ -4,9 +4,13 @@
 #include "data/torrent_repository.h"
 #include "domain/torrent_codec.h"
 #include "net/p2p_transport.h"
+#include "net/torrent_engine.h"
 #include "peer/peer_api.h"
+#include "rest/api_router.h"
 #include "services/feed_service.h"
 #include "services/indexing_service.h"
+#include "services/download_service.h"
+#include "services/magnet_importer.h"
 #include "services/peer_registry.h"
 #include "ui/searchresultmodel.h"
 
@@ -15,16 +19,32 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QNetworkAccessManager>
+#include <QNetworkDatagram>
 #include <QNetworkReply>
 #include <QProcess>
 #include <QScopeGuard>
+#include <QPointer>
 #include <QSemaphore>
 #include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QUdpSocket>
 #include <QUuid>
 #include <QtTest/QtTest>
+
+#pragma push_macro("emit")
+#pragma push_macro("slots")
+#pragma push_macro("signals")
+#undef emit
+#undef slots
+#undef signals
+#include "librats/bittorrent/client.h"
+#include "librats/dht/krpc.h"
+#include "librats/subsystems/bittorrent.h"
+#pragma pop_macro("signals")
+#pragma pop_macro("slots")
+#pragma pop_macro("emit")
 
 using rats::app::Application;
 using rats::domain::ContentCategory;
@@ -157,8 +177,194 @@ class TestPeerSearch : public QObject {
 private slots:
     void blockedSearchKeepsMainLoopResponsive();
     void twoNodes();
+    void magnetDiscovery();
     void packagedPeer();
 };
+
+void TestPeerSearch::magnetDiscovery()
+{
+    using rats::net::TorrentEngine;
+    using rats::service::MagnetImporter;
+    using rats::service::TorrentImportItem;
+    using Status = TorrentImportItem::Status;
+    QTemporaryDir seedData;
+    QTemporaryDir clientData;
+    QVERIFY(prepareNode(seedData, tcpPort()));
+    QVERIFY(prepareNode(clientData, tcpPort()));
+    Application seedNode(options(seedData));
+    Application clientNode(options(clientData));
+    QVERIFY(seedNode.start());
+    QVERIFY(clientNode.start());
+    auto* seedClient = seedNode.transport()->bittorrent()->client();
+    auto* client = clientNode.transport()->bittorrent()->client();
+    QVERIFY(seedClient && client);
+    const auto seedPort = seedClient->listen_port();
+    QVERIFY(seedPort > 0);
+    const auto uri = [](const QString& hash) { return QStringLiteral("magnet:?xt=urn:btih:") + hash; };
+
+    const QString trackerPayload = seedData.filePath("tracker-seed.txt");
+    QVERIFY(writeFile(trackerPayload, "Synthetic tracker discovery fixture"));
+    const auto trackerSeed = seedNode.engine()->createAndSeed(trackerPayload, {}, {}, {}, {});
+    QVERIFY(trackerSeed.ok);
+    QTcpServer tracker;
+    QVERIFY(tracker.listen(QHostAddress::LocalHost));
+    int trackerRequests = 0;
+    QObject::connect(&tracker, &QTcpServer::newConnection, &tracker, [&] {
+        while (auto* socket = tracker.nextPendingConnection()) {
+            auto respond = [&, socket, request = QByteArray()]() mutable {
+                request += socket->readAll();
+                if (!request.contains("\r\n\r\n"))
+                    return;
+                ++trackerRequests;
+                QByteArray peer = QByteArray::fromHex("7f000001");
+                peer.append(char(seedPort >> 8));
+                peer.append(char(seedPort & 0xff));
+                const QByteArray body = "d8:intervali60e5:peers6:" + peer + "e";
+                socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + QByteArray::number(body.size())
+                    + "\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            };
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, respond);
+            QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        }
+    });
+    MagnetImporter importer(clientNode.torrents(), clientNode.indexing(), [&](const auto& magnet, const auto& cancel, auto done) {
+        const int timeout = magnet.hash.startsWith(QLatin1String("42")) ? 250 : 15000;
+        return clientNode.engine()->fetchMagnetMetadata(magnet, cancel, std::move(done), timeout);
+    });
+    QVector<TorrentImportItem> items;
+    QObject::connect(&importer, &MagnetImporter::itemsReady, this, [&](const auto& batch) { items += batch; });
+    QSignalSpy finished(&importer, &MagnetImporter::finished);
+    const auto trackerUrl = QStringLiteral("http://127.0.0.1:%1/announce").arg(tracker.serverPort());
+    QVERIFY(importer.start({uri(trackerSeed.hash) + "&tr=" + QString::fromLatin1(QUrl::toPercentEncoding(trackerUrl))}));
+    QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 22000);
+    QVERIFY(trackerRequests > 0);
+    QCOMPARE(items.size(), 1);
+    QCOMPARE(items.takeFirst().status, Status::Added);
+    auto stored = clientNode.torrents()->get(trackerSeed.hash, true);
+    QVERIFY(stored);
+    QCOMPARE(stored->fileList.first().path, QStringLiteral("tracker-seed.txt"));
+    QVERIFY(!clientNode.engine()->status(trackerSeed.hash).exists);
+    QVERIFY(!QFileInfo::exists(clientData.filePath("tracker-seed.txt")));
+    finished.clear();
+
+    const QString dhtPayload = seedData.filePath("dht-seed.txt");
+    QVERIFY(writeFile(dhtPayload, "Synthetic DHT discovery fixture"));
+    const auto dhtSeed = seedNode.engine()->createAndSeed(dhtPayload, {}, {}, {}, {});
+    QVERIFY(dhtSeed.ok);
+    QUdpSocket dhtResponder;
+    QVERIFY(dhtResponder.bind(QHostAddress(QHostAddress::LocalHost), 0));
+    librats::NodeId responderId;
+    responderId.fill(0x37);
+    const auto dhtHash = librats::bittorrent::info_hash_from_hex(dhtSeed.hash.toStdString());
+    QVERIFY(dhtHash);
+    int dhtHits = 0;
+    QObject::connect(&dhtResponder, &QUdpSocket::readyRead, &dhtResponder, [&] {
+        using librats::KrpcProtocol;
+        while (dhtResponder.hasPendingDatagrams()) {
+            const auto datagram = dhtResponder.receiveDatagram();
+            const auto bytes = datagram.data();
+            const auto query = KrpcProtocol::decode_message({bytes.begin(), bytes.end()});
+            if (!query || query->type != librats::KrpcMessageType::Query)
+                continue;
+            auto reply = KrpcProtocol::create_ping_response(query->transaction_id, responderId);
+            if (query->query_type == librats::KrpcQueryType::FindNode) {
+                reply = KrpcProtocol::create_find_node_response(query->transaction_id, responderId, {});
+            } else if (query->query_type == librats::KrpcQueryType::GetPeers) {
+                std::vector<librats::Address> peers;
+                if (query->info_hash == *dhtHash) {
+                    ++dhtHits;
+                    peers.emplace_back("127.0.0.1", seedPort);
+                }
+                reply = KrpcProtocol::create_get_peers_response(query->transaction_id, responderId, peers, "test");
+            }
+            const auto response = KrpcProtocol::encode_message(reply);
+            dhtResponder.writeDatagram(reinterpret_cast<const char*>(response.data()), response.size(),
+                datagram.senderAddress(), datagram.senderPort());
+        }
+    });
+    auto* dht = client->get_dht_client();
+    QVERIFY(dht);
+    QVERIFY(dht->bootstrap({{"127.0.0.1", dhtResponder.localPort()}}));
+    QTRY_VERIFY_WITH_TIMEOUT(dht->get_routing_table_size() > 0, 6000);
+    QVERIFY(importer.start({uri(dhtSeed.hash)}));
+    QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 22000);
+    QVERIFY(dhtHits > 0);
+    QCOMPARE(items.size(), 1);
+    QCOMPARE(items.takeFirst().status, Status::Added);
+    stored = clientNode.torrents()->get(dhtSeed.hash, true);
+    QVERIFY(stored);
+    QCOMPARE(stored->fileList.first().path, QStringLiteral("dht-seed.txt"));
+    QVERIFY(clientNode.downloads()->allDownloads().isEmpty());
+    QVERIFY(!clientNode.engine()->status(dhtSeed.hash).exists);
+    finished.clear();
+
+    const auto originalAdded = stored->added;
+    stored->name = "Stale summary";
+    QVERIFY(clientNode.torrents()->update(*stored));
+    QVERIFY(clientNode.torrents()->updateFiles(dhtSeed.hash, {{QStringLiteral("stale.txt"), 1}}));
+    QVERIFY(clientNode.torrents()->updateVotes(dhtSeed.hash, 7, 2));
+    auto metadata = std::make_shared<std::optional<Torrent>>();
+    using Engine = rats::net::TorrentEngine;
+    const QPointer<QObject> receiver(this);
+    QVERIFY(clientNode.engine()->fetchMagnetMetadata({dhtSeed.hash, {}, false}, std::make_shared<std::atomic_bool>(false),
+        [metadata, receiver](Engine::MetadataStatus status, Torrent torrent) {
+            QMetaObject::invokeMethod(receiver, [metadata, status, torrent = std::move(torrent)] {
+                *metadata = status == Engine::MetadataStatus::Ready ? torrent : Torrent{};
+            }, Qt::QueuedConnection);
+        }, 10000));
+    QTRY_VERIFY_WITH_TIMEOUT(metadata->has_value(), 12000);
+    QVERIFY((*metadata)->isValid());
+    auto updated = std::make_shared<std::optional<bool>>();
+    QVERIFY(clientNode.search()->refreshMetadataAsync(this, **metadata, [updated](bool saved) { *updated = saved; }));
+    QTRY_VERIFY(updated->has_value());
+    QVERIFY(**updated);
+    stored = clientNode.torrents()->get(dhtSeed.hash, true);
+    QVERIFY(stored);
+    QCOMPARE(stored->name, QStringLiteral("dht-seed.txt"));
+    QCOMPARE(stored->fileList.first().path, QStringLiteral("dht-seed.txt"));
+    QCOMPARE(stored->added, originalAdded);
+    QCOMPARE(stored->good, 7);
+    QCOMPARE(stored->bad, 2);
+    QVERIFY(!clientNode.engine()->status(dhtSeed.hash).exists);
+    QVERIFY(clientNode.torrents()->setExcluded({dhtSeed.hash}, true));
+    QVERIFY(!clientNode.torrents()->refreshMetadata(**metadata));
+    QVERIFY(clientNode.torrents()->setExcluded({dhtSeed.hash}, false));
+
+    QVERIFY(clientNode.torrents()->remove(dhtSeed.hash));
+    auto filtered = std::make_shared<std::optional<rats::Result>>();
+    clientNode.api()->call("search.torrents", {{"text", uri(dhtSeed.hash)}, {"adultMode", "only"}},
+        [filtered](const rats::Result& result) { *filtered = result; });
+    QTRY_VERIFY_WITH_TIMEOUT(filtered->has_value(), 22000);
+    QVERIFY((*filtered)->ok());
+    QVERIFY((*filtered)->data().toArray().isEmpty());
+    QVERIFY(clientNode.torrents()->exists(dhtSeed.hash));
+
+    auto visible = std::make_shared<std::optional<rats::Result>>();
+    clientNode.api()->call("search.torrents", {{"text", dhtSeed.hash}, {"adultMode", "hide"}},
+        [visible](const rats::Result& result) { *visible = result; });
+    QTRY_VERIFY_WITH_TIMEOUT(visible->has_value(), 3000);
+    QVERIFY((*visible)->ok());
+    QCOMPARE((*visible)->data().toArray().size(), 1);
+    QCOMPARE((*visible)->data().toArray().first().toObject()["hash"].toString(), dhtSeed.hash);
+
+    const QString unknown = QStringLiteral("42") + QString(38, u'c');
+    QVERIFY(importer.start({uri(unknown)}));
+    QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 5000);
+    QCOMPARE(items.size(), 1);
+    QCOMPARE(items.takeFirst().status, Status::Timeout);
+    QVERIFY(!clientNode.torrents()->exists(unknown));
+    QVERIFY(!clientNode.engine()->status(unknown).exists);
+    finished.clear();
+
+    QVERIFY(clientNode.engine()->addMagnet(unknown, clientData.path()));
+    QVERIFY(importer.start({uri(unknown)}));
+    QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 5000);
+    QCOMPARE(items.size(), 1);
+    QCOMPARE(items.takeFirst().status, Status::Timeout);
+    QVERIFY(clientNode.engine()->status(unknown).exists);
+    clientNode.engine()->remove(unknown);
+}
 
 void TestPeerSearch::blockedSearchKeepsMainLoopResponsive()
 {
@@ -223,14 +429,69 @@ void TestPeerSearch::twoNodes()
     QVERIFY(!clientId.isEmpty());
     QTRY_COMPARE_WITH_TIMEOUT(sending.peers()->connectedPeers().value(serverId).searchProtocol, 2, 10000);
 
+    const QString torrentPath = servingData.filePath(QStringLiteral("\u79cd\u5b50.torrent"));
+    QVERIFY(writeFile(torrentPath, "d4:infod6:lengthi1e4:name13:rest-test.txt12:piece lengthi16384e6:pieces20:"
+        + QByteArray(20, 'a') + "ee"));
+    int importResponses = 0;
+    serving.api()->call("torrent.import", {{"file", torrentPath}}, [&](const rats::Result& result) {
+        QVERIFY2(result.ok(), qPrintable(result.error()));
+        const auto payload = result.data().toObject();
+        QVERIFY(payload["imported"].toBool());
+        QVERIFY(!payload["alreadyExists"].toBool());
+        QCOMPARE(rats::domain::codec::torrentFromJson(payload).fileList.size(), 1);
+        ++importResponses;
+    });
+    serving.api()->call("torrent.import", {{"path", torrentPath}}, [&](const rats::Result& result) {
+        QVERIFY(result.ok());
+        const auto payload = result.data().toObject();
+        QVERIFY(!payload["imported"].toBool());
+        QVERIFY(payload["alreadyExists"].toBool());
+        ++importResponses;
+    });
+    QCOMPARE(importResponses, 2);
+
     const QString movie = QStringLiteral("\u7535\u5f71");
-    const Torrent exact = fixture(1, movie + " Ubuntu Linux 1080p",
+    Torrent exact = fixture(1, movie + " Ubuntu Linux 1080p",
         { "root/" + movie + " Ubuntu Linux 1080p.mkv" });
+    exact.contentCategory = ContentCategory::Movie;
     const Torrent split = fixture(2, "Split paths", { movie + ".mkv", "1080p.txt" });
     Torrent excluded = fixture(3, movie + " Ubuntu Linux 1080p unsafe", { movie + " Ubuntu Linux 1080p.mkv" });
     excluded.contentCategory = ContentCategory::XXX;
-    const Torrent prefix = fixture(4, movie + " Ubuntux Linux 1080p", { movie + " Ubuntux Linux 1080p.mkv" });
+    Torrent prefix = fixture(4, movie + " Ubuntux Linux 1080p", { movie + " Ubuntux Linux 1080p.mkv" });
+    prefix.contentCategory = ContentCategory::Movie;
     QCOMPARE(serving.torrents()->addMany({ exact, split, excluded, prefix }), 4);
+    for (const auto& method : {QStringLiteral("search.torrents"), QStringLiteral("search.files")}) {
+        QJsonObject params{{"text", "\"Ubuntu Linux\""}, {"safeSearch", true}};
+        const auto check = [&](const QJsonObject& options, int count) {
+            auto response = std::make_shared<std::optional<rats::Result>>();
+            serving.api()->call(method, options, [response](const rats::Result& result) { *response = result; });
+            QTRY_VERIFY_WITH_TIMEOUT(response->has_value(), 3000);
+            QCOMPARE((*response)->ok(), count >= 0);
+            if (count >= 0)
+                QCOMPARE((*response)->data().toArray().size(), count);
+        };
+        check(params, 1);
+        params["adultMode"] = "only";
+        check(params, 1);
+        params["adultMode"] = "all";
+        check(params, 2);
+        params["adultMode"] = "hide";
+        params["safeSearch"] = false;
+        check(params, 1);
+        params["adultMode"] = "invalid";
+        check(params, -1);
+        params["adultMode"] = 3;
+        check(params, -1);
+    }
+
+    for (const QString& query : {excluded.hash, QStringLiteral("magnet:?xt=urn:btih:") + excluded.hash}) {
+        auto response = std::make_shared<std::optional<rats::Result>>();
+        serving.api()->call("search.torrents", {{"text", query}, {"adultMode", "hide"}},
+            [response](const rats::Result& result) { *response = result; });
+        QTRY_VERIFY_WITH_TIMEOUT(response->has_value(), 2000);
+        QVERIFY((*response)->ok());
+        QVERIFY((*response)->data().toArray().isEmpty());
+    }
     Replies replies(sending.peerApi());
     auto send = [&](const SearchService::Request& request) {
         replies.clear();
@@ -241,10 +502,11 @@ void TestPeerSearch::twoNodes()
 
     SearchService::Request request;
     request.query = movie;
-    request.safeSearch = true;
+    request.adultMode = rats::domain::AdultContentMode::Hide;
     request.sizeMin = request.sizeMax = 1000;
     request.filesMin = request.filesMax = 1;
     request.contentType = QStringLiteral("video");
+    QVERIFY(sending.peers()->connectedPeers().value(serverId).adultSearchModes);
     const auto shortId = send(request);
     QTRY_COMPARE(replies.torrents.size(), 2);
     QTRY_COMPARE(replies.files.size(), 2);
@@ -253,6 +515,14 @@ void TestPeerSearch::twoNodes()
     QCOMPARE(shortHit.sourcePeerId, serverId);
     QVERIFY(shortHit.remote);
     QVERIFY(shortHit.matchingPaths.front().contains(QStringLiteral("<b>") + movie + QStringLiteral("</b>")));
+
+    request.adultMode = rats::domain::AdultContentMode::Only;
+    send(request);
+    QTRY_COMPARE(replies.torrents.size(), 1);
+    QTRY_COMPARE(replies.files.size(), 1);
+    QCOMPARE(Replies::hit(replies.torrents.front()).torrent.hash, excluded.hash);
+    QCOMPARE(Replies::hit(replies.files.front()).torrent.hash, excluded.hash);
+    request.adultMode = rats::domain::AdultContentMode::Hide;
 
     request.query = movie + " \"Ubuntu Linux\" 1080p";
     const auto phraseId = send(request);
@@ -276,6 +546,26 @@ void TestPeerSearch::twoNodes()
     QTRY_COMPARE(replies.files.size(), 1);
     QCOMPARE(replies.files.front().at(0).toString(), fuzzyId);
     QVERIFY(Replies::hit(replies.files.front()).fuzzy);
+
+    QVERIFY(serving.torrents()->setExcluded({exact.hash}, true));
+    request.query = movie;
+    request.fuzzy = false;
+    request.filesMax = 1;
+    send(request);
+    QTRY_COMPARE(replies.torrents.size(), 1);
+    QTRY_COMPARE(replies.files.size(), 1);
+    QCOMPARE(Replies::hit(replies.torrents.front()).torrent.hash, prefix.hash);
+    QCOMPARE(Replies::hit(replies.files.front()).torrent.hash, prefix.hash);
+    bool detailReturned = false;
+    serving.api()->call("torrent.get", {{"hash", exact.hash}, {"files", true}}, [&](const rats::Result& result) {
+        QVERIFY(!result.ok());
+        detailReturned = true;
+    });
+    QTRY_VERIFY_WITH_TIMEOUT(detailReturned, 2000);
+    QVERIFY(serving.torrents()->setExcluded({exact.hash}, false));
+    request.query = "\"Linux 1080p\" ubntu";
+    request.fuzzy = true;
+    request.filesMax = 0;
 
     // Delay both real request lanes on the serving node. Reply to the old
     // search after the same text was submitted again with different options.
@@ -323,6 +613,15 @@ void TestPeerSearch::twoNodes()
     QVERIFY(!model.getHit(0).fuzzy);
     QCOMPARE(model.getHit(0).matchingPaths, hit.matchingPaths);
 
+    // An in-flight result for a locally excluded remote-only hash is dropped.
+    QVERIFY(sending.torrents()->setExcluded({exact.hash}, true));
+    QVERIFY(reply(currentId, "files", hit));
+    QVERIFY(reply(currentId, "torrents", hit));
+    QTest::qWait(100);
+    QCOMPARE(replies.files.size(), 3);
+    QVERIFY(replies.torrents.isEmpty());
+    QVERIFY(sending.torrents()->setExcluded({exact.hash}, false));
+
     // A late legacy response from the queried peer must be ignored even when
     // it claims to match the current text.
     QJsonObject legacyHit = rats::domain::codec::toJson(exact);
@@ -334,13 +633,58 @@ void TestPeerSearch::twoNodes()
     QCOMPARE(replies.files.size(), 3);
     QVERIFY(replies.torrents.isEmpty());
 
+    QList<QJsonObject> metadataRequests;
+    serving.transport()->registerHandler("torrent", [&](const QString& from, const QJsonObject& data) {
+        if (from == clientId)
+            metadataRequests.append(data);
+    });
+    SearchHit unknown = hit;
+    unknown.torrent = fixture(5, "Unclassified result", {"readme.txt"});
+    QVERIFY(reply(currentId, "torrents", unknown));
+    QTRY_COMPARE(metadataRequests.size(), 1);
+    QCOMPARE(metadataRequests.front()["classificationSearchId"].toString(), currentId);
+    QVERIFY(replies.torrents.isEmpty());
+    const auto nextId = send(request);
+    QVERIFY(reply(nextId, "torrents", unknown));
+    QTRY_COMPARE(metadataRequests.size(), 2);
+    auto metadata = rats::domain::codec::toJson(unknown.torrent, {true, false});
+    metadata["classificationSearchId"] = currentId;
+    QVERIFY(serving.transport()->sendMessage(clientId, "torrent_response", metadata));
+    QTest::qWait(100);
+    QVERIFY(replies.torrents.isEmpty());
+    metadata["classificationSearchId"] = nextId;
+    QVERIFY(serving.transport()->sendMessage(clientId, "torrent_response", metadata));
+    QTRY_COMPARE(replies.torrents.size(), 1);
+    QVERIFY(reply(nextId, "files", unknown));
+    QTRY_COMPARE(replies.files.size(), 1);
+    QCOMPARE(metadataRequests.size(), 2);
+
+    QVERIFY(serving.transport()->sendMessage(clientId, "client_info", {{"searchProtocol", 2}}));
+    QTRY_VERIFY(!sending.peers()->connectedPeers().value(serverId).adultSearchModes);
+    received.clear();
+    request.adultMode = rats::domain::AdultContentMode::Only;
+    send(request);
+    QTest::qWait(150);
+    QVERIFY(received.isEmpty());
+    request.adultMode = rats::domain::AdultContentMode::Hide;
+    const auto legacyModeId = send(request);
+    QTRY_COMPARE(received.size(), 2);
+    QVERIFY(received.front()["safeSearch"].toBool());
+    QVERIFY(!received.front().contains("adultMode"));
+    SearchHit adult = hit;
+    adult.torrent = excluded;
+    QVERIFY(reply(legacyModeId, "torrents", adult));
+    QVERIFY(reply(legacyModeId, "torrents", hit));
+    QTRY_COMPARE(replies.torrents.size(), 1);
+    QCOMPARE(Replies::hit(replies.torrents.front()).torrent.hash, exact.hash);
+
     // Legacy-only peers aren't queried by the new client. Upgraded peers can
     // still serve ordinary queries received from an older client.
     QVERIFY(serving.transport()->sendMessage(clientId, "client_info", {}));
     QTRY_COMPARE(sending.peers()->connectedPeers().value(serverId).searchProtocol, 0);
     request = SearchService::Request{};
     request.query = "Ubuntu";
-    request.safeSearch = true;
+    request.adultMode = rats::domain::AdultContentMode::Hide;
     received.clear();
     send(request);
 

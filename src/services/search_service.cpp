@@ -3,6 +3,7 @@
 #include "common/performance_metrics.h"
 #include "common/infohash.h"
 #include "data/query.h"
+#include "domain/content_classifier.h"
 
 #include <QPointer>
 #include <QScopeGuard>
@@ -15,6 +16,7 @@ SearchService::SearchService(data::TorrentRepository* repository, QObject* paren
     : QObject(parent), repository_(repository)
 {
     desktopPool_.setMaxThreadCount(1);
+    detailsPool_.setMaxThreadCount(1);
     apiPool_.setMaxThreadCount(2);
     peerPool_.setMaxThreadCount(2);
 }
@@ -38,13 +40,22 @@ void SearchService::stopAsync()
     sharedCancellation_.reset();
     if (desktopCancellation_)
         desktopCancellation_->store(true, std::memory_order_relaxed);
+    cancelDetails();
     desktopPool_.clear();
     apiPool_.clear();
     peerPool_.clear();
     desktopPool_.waitForDone();
+    detailsPool_.waitForDone();
     apiPool_.waitForDone();
     peerPool_.waitForDone();
     pendingApi_ = pendingPeer_ = 0;
+}
+
+void SearchService::cancelDetails()
+{
+    if (detailsCancellation_)
+        detailsCancellation_->store(true, std::memory_order_relaxed);
+    detailsPool_.clear();
 }
 
 template<typename Work, typename Done>
@@ -64,6 +75,11 @@ bool SearchService::submit(QObject* receiver, Lane lane, Work work, Done done)
         desktopPool_.clear();
         desktopCancellation_ = std::make_shared<std::atomic_bool>(false);
         cancellation = desktopCancellation_;
+    } else if (lane == Lane::Details) {
+        cancelDetails();
+        detailsCancellation_ = std::make_shared<std::atomic_bool>(false);
+        cancellation = detailsCancellation_;
+        pool = &detailsPool_;
     } else if (lane == Lane::Api) {
         ++pendingApi_;
         pool = &apiPool_;
@@ -100,8 +116,32 @@ bool SearchService::searchAsync(QObject* receiver, Request request, Mode mode, L
             results.torrents = searchTorrents(request, cancellation);
         if (mode != Mode::Torrents && !cancellation->load(std::memory_order_relaxed))
             results.files = searchFiles(request, cancellation);
+        const auto hash = mode == Mode::Files ? QString() : extractInfoHash(request.query);
+        if (!hash.isEmpty() && request.offset == 0 && request.limit > 0 && results.torrents.isEmpty()
+            && !cancellation->load(std::memory_order_relaxed)
+            && !repository_->isExcluded(hash)) {
+            const auto slot = repository_->resolve(hash);
+            results.hashMayFetch = !slot.failed && !slot.ours;
+        }
         return results;
-    }, std::move(completed));
+    }, [this, completed = std::move(completed)](Results results) {
+        const auto hidden = [this](const auto& hit) { return repository_->isExcluded(hit.torrent.hash); };
+        results.torrents.removeIf(hidden);
+        results.files.removeIf(hidden);
+        completed(std::move(results));
+    });
+}
+
+bool SearchService::browseAsync(QObject* receiver, data::TorrentRepository::LibraryQuery query,
+    std::function<void(std::optional<data::TorrentRepository::LibraryPage>)> completed)
+{
+    return submit(receiver, Lane::Api, [this, query = std::move(query)](const auto& cancellation) {
+        return cancellation->load(std::memory_order_relaxed) ? std::nullopt : repository_->browse(query);
+    }, [this, completed = std::move(completed)](std::optional<data::TorrentRepository::LibraryPage> page) {
+        if (page)
+            page->torrents.removeIf([this](const auto& torrent) { return repository_->isExcluded(torrent.hash); });
+        completed(std::move(page));
+    });
 }
 
 bool SearchService::exportAsync(QObject* receiver, ExportWork work,
@@ -113,13 +153,43 @@ bool SearchService::exportAsync(QObject* receiver, ExportWork work,
     }, std::move(completed));
 }
 
-bool SearchService::getAsync(QObject* receiver, QString hash, bool includeFiles, Lane lane,
-    std::function<void(std::optional<domain::Torrent>)> completed)
+bool SearchService::getAsync(QObject* receiver, QString hash, bool includeFiles, Lane lane, domain::AdultContentMode adultMode,
+    std::function<void(LookupResult)> completed)
 {
-    return submit(receiver, lane, [this, hash = std::move(hash), includeFiles](const auto& cancellation) {
-        return cancellation->load(std::memory_order_relaxed) ? std::optional<domain::Torrent>()
-            : repository_->get(hash, includeFiles);
+    return submit(receiver, lane, [this, hash, includeFiles, adultMode](const auto& cancellation) -> LookupResult {
+        if (cancellation->load(std::memory_order_relaxed) || repository_->isExcluded(hash))
+            return {};
+        auto slot = repository_->resolve(hash, true);
+        if (slot.failed || (slot.stored && !domain::allowsAdultContentMode(adultMode, slot.stored->contentCategory)))
+            return {};
+        if (slot.stored && includeFiles && !cancellation->load(std::memory_order_relaxed))
+            slot.stored->fileList = repository_->filesOf(hash);
+        return {std::move(slot.stored), true};
+    }, [this, hash, completed = std::move(completed)](LookupResult result) {
+        completed(repository_->isExcluded(hash) ? LookupResult{} : std::move(result));
+    });
+}
+
+bool SearchService::refreshMetadataAsync(QObject* receiver, domain::Torrent metadata, std::function<void(bool)> completed)
+{
+    return submit(receiver, Lane::Api, [this, metadata = std::move(metadata)](const auto& cancellation) mutable {
+        if (cancellation->load(std::memory_order_relaxed))
+            return false;
+        domain::ContentClassifier::classify(metadata);
+        return repository_->refreshMetadata(metadata);
     }, std::move(completed));
+}
+
+bool SearchService::matchesFilters(const Request& request, const domain::Torrent& torrent)
+{
+    using domain::ContentType;
+    const auto type = torrent.contentType;
+    const bool typeMatches = request.contentType.isEmpty() || (request.contentType == QLatin1String("application")
+        ? (type == ContentType::Software || type == ContentType::Games)
+        : type == domain::contentTypeFromString(request.contentType));
+    return typeMatches && domain::allowsAdultContentMode(request.adultMode, torrent.contentCategory)
+        && (request.sizeMin <= 0 || torrent.size >= request.sizeMin) && (request.sizeMax <= 0 || torrent.size <= request.sizeMax)
+        && (request.filesMin <= 0 || torrent.files >= request.filesMin) && (request.filesMax <= 0 || torrent.files <= request.filesMax);
 }
 
 QString SearchService::extractInfoHash(const QString& query)
@@ -176,7 +246,7 @@ data::TorrentRepository::SearchQuery SearchService::toRepositoryQuery(const Requ
     q.limit = r.limit;
     q.sort = r.sort;
     q.descending = r.descending;
-    q.safeSearch = r.safeSearch;
+    q.adultMode = r.adultMode;
     q.fuzzy = r.fuzzy;
     q.contentType = r.contentType;
     q.sizeMin = r.sizeMin;

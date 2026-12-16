@@ -70,13 +70,19 @@ QString validatePaths(const QString& source, const QString& destination)
     if (destination.trimmed().isEmpty() || !QFileInfo(destination).isAbsolute())
         return message("Choose an absolute destination path.");
     const auto from = comparable(normalizedPath(source));
-    const auto to = comparable(normalizedPath(destination));
+    const auto targetPath = normalizedPath(destination);
+    const auto to = comparable(targetPath);
     if (from == to || inside(to, from) || inside(from, to))
         return message("Choose a destination outside the current data directory.");
     const QFileInfo target(destination);
     if (target.isSymLink() || target.isJunction() || (target.exists() && !target.isDir())
         || !QFileInfo(target.absolutePath()).isDir())
         return message("Choose an empty folder or a new folder inside an existing directory.");
+#ifdef Q_OS_WIN
+    // The bundled searchd resolves its working directory through narrow Windows APIs.
+    if (QString::fromLocal8Bit(targetPath.toLocal8Bit()) != targetPath)
+        return message("The database cannot open this Windows path. Choose a destination using characters supported by the system code page.");
+#endif
     return {};
 }
 
@@ -84,7 +90,7 @@ QString validatePaths(const QString& source, const QString& destination)
 // Generated paths, process locks and caches are rebuilt on the next startup.
 bool persistent(const QString& name)
 {
-    static const QStringList entries { "database", "rats.json", "favorites.json", "search-history.json",
+    static const QStringList entries { "database", "rats.json", "favorites.json", "search-history.json", "excluded-torrents.txt",
         "migrations.json", "torrents_session.json", "peers.json", "identity.key", "storage", "translations",
         "dht_routing.json", "dht_routing_v6.json" };
     return entries.contains(name) || (name.startsWith(QLatin1String("binlog.")) && name != QLatin1String("binlog.lock"));

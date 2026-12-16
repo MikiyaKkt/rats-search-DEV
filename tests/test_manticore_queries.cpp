@@ -14,7 +14,10 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
+#include <QScopeGuard>
+#include <QSemaphore>
 #include <QTemporaryDir>
+#include <QLockFile>
 #include <QThread>
 #include <QtTest/QtTest>
 
@@ -27,14 +30,17 @@
 #include "domain/content.h"
 #include "domain/torrent.h"
 #include "domain/torrent_codec.h"
+#include "net/torrent_engine.h"
 #include "services/database_dump.h"
 #include "services/database_exporter.h"
 #include "services/database_importer.h"
 #include "services/filter_policy.h"
 #include "services/indexing_service.h"
+#include "services/magnet_importer.h"
 #include "services/migration_service.h"
 #include "services/crawler_pipeline.h"
 #include "services/search_service.h"
+#include "services/torrent_file_importer.h"
 #include <thread>
 #include <atomic>
 #include <algorithm>
@@ -44,6 +50,7 @@ using rats::data::Manticore;
 using rats::data::SelectQuery;
 using rats::data::TorrentRepository;
 using rats::domain::ContentCategory;
+using rats::domain::AdultContentMode;
 using rats::domain::ContentType;
 using rats::domain::File;
 using rats::domain::Torrent;
@@ -73,6 +80,10 @@ private slots:
     void testRemove();
     void testSelectQueryAgainstLiveIndex();
     void testPageAfterIdWalksPastMaxMatches();
+    void testLibraryExclusion();
+    void testDesktopAdultContentQueries();
+    void testBatchTorrentFileImport();
+    void testBatchMagnetImport();
     void testRowIdIsDerivedFromHash();
     void testFilesRowSharesTheTorrentId();
     void testReAddDoesNotDuplicateRow();
@@ -94,6 +105,10 @@ private slots:
     void testImportIsAMergeNotADuplicate();
     void testCancelledExportLeavesNoFile();
     void testInterruptedImportResumesWhereItStopped();
+    void testLibrarySortAndJump();
+#ifdef Q_OS_WIN
+    void testDetachedDaemonStopsBeforeMigration();
+#endif
 
 private:
     // Build a valid torrent with a distinct 40-hex hash derived from `n`.
@@ -112,6 +127,495 @@ private:
     rats::service::FilterPolicy* filter_ = nullptr;
     rats::service::IndexingService* indexing_ = nullptr;
 };
+
+void TestManticoreQueries::testDesktopAdultContentQueries()
+{
+    QVERIFY(repo_->loadExclusions(tempDir_->filePath(QStringLiteral("adult-mode-exclusions.txt"))));
+    auto adult = makeTorrent(85100, QStringLiteral("visibilityfixture adult"), ContentType::Pictures);
+    auto ordinary = makeTorrent(85101, QStringLiteral("visibilityfixture ordinary"), ContentType::Pictures);
+    auto unknown = makeTorrent(85102, QStringLiteral("visibilityfixture unknown"), ContentType::Pictures);
+    auto excluded = makeTorrent(85103, QStringLiteral("visibilityfixture excluded"), ContentType::Pictures);
+    adult.contentCategory = excluded.contentCategory = ContentCategory::XXX;
+    ordinary.contentCategory = ContentCategory::Movie;
+    adult.added = QDateTime::fromSecsSinceEpoch(2100000000);
+    ordinary.added = adult.added.addSecs(-1);
+    unknown.added = adult.added.addSecs(-2);
+    excluded.added = adult.added.addSecs(1);
+    for (auto* torrent : {&adult, &ordinary, &unknown, &excluded})
+        torrent->fileList = {{QStringLiteral("root/visibilitypath.jpg"), 1}};
+
+    QVERIFY(repo_->addMany({adult, ordinary, unknown, excluded}) == 4);
+    QVERIFY(repo_->setExcluded({excluded.hash}, true));
+    const auto cleanup = qScopeGuard([&] {
+        repo_->setExcluded({excluded.hash}, false);
+        for (const auto* torrent : {&adult, &ordinary, &unknown, &excluded})
+            repo_->remove(torrent->hash);
+    });
+    const auto check = [&](AdultContentMode mode, const QStringList& expected) {
+        const auto hashes = [](const auto& hits) {
+            QStringList result;
+            for (const auto& hit : hits)
+                result.append(hit.torrent.hash);
+            return result;
+        };
+        TorrentRepository::SearchQuery query;
+        query.text = QStringLiteral("visibilityfixture");
+        query.adultMode = mode;
+        query.sort = QStringLiteral("added");
+        QCOMPARE(hashes(repo_->searchTorrents(query)), expected);
+        query.text = QStringLiteral("visibilitypath");
+        QCOMPARE(hashes(repo_->searchFiles(query)), expected);
+        query.text = adult.hash;
+        QCOMPARE(!repo_->searchTorrents(query).isEmpty(), expected.contains(adult.hash));
+
+        TorrentRepository::LibraryQuery browse{QStringLiteral("pictures"), 1, 1};
+        browse.adultMode = mode;
+        for (const auto& hash : expected) {
+            const auto page = repo_->browse(browse);
+            QVERIFY(page);
+            QCOMPARE(page->total, expected.size());
+            QCOMPARE(page->pageCount, expected.size());
+            QCOMPARE(page->page, browse.page++);
+            QCOMPARE(page->torrents.size(), 1);
+            QCOMPARE(page->torrents.first().hash, hash);
+        }
+    };
+    check(AdultContentMode::Hide, {ordinary.hash, unknown.hash});
+    check(AdultContentMode::All, {adult.hash, ordinary.hash, unknown.hash});
+    check(AdultContentMode::Only, {adult.hash});
+}
+
+void TestManticoreQueries::testBatchMagnetImport()
+{
+    using rats::net::TorrentEngine;
+    using rats::service::MagnetImporter;
+    using rats::service::TorrentImportItem;
+    using Status = TorrentImportItem::Status;
+    const QString hex = QStringLiteral("0102030405060708090a0b0c0d0e0f1011121314");
+    const QString base32 = QStringLiteral("aebagbafaydqqcikbmga2dqpcaireeyu");
+    const auto uri = [](const QString& hash) { return QStringLiteral("magnet:?xt=urn:btih:") + hash; };
+    QCOMPARE(TorrentEngine::parseMagnet(QStringLiteral(" MAGNET:?XT=urn%3ABTIH%3A") + base32).hash, hex);
+    QCOMPARE(TorrentEngine::parseMagnet(uri(hex) + "&xt=urn:btmh:1220abcd").hash, hex);
+    QVERIFY(TorrentEngine::parseMagnet("magnet:?xt=urn:btmh:1220abcd").v2Only);
+    QVERIFY(TorrentEngine::parseMagnet(uri(hex) + "&xt=urn:btih:" + QString(40, u'a')).hash.isEmpty());
+    QVERIFY(TorrentEngine::parseMagnet("magnet:?dn=" + hex).hash.isEmpty());
+    QVERIFY(TorrentEngine::parseMagnet(uri(QString(40, u'0'))).hash.isEmpty());
+
+    auto existing = makeTorrent(84101, "Existing magnet fixture");
+    existing.fileList = {{"existing.txt", 1}};
+    const auto excluded = makeTorrent(84102, "Excluded magnet fixture");
+    const auto timeout = makeTorrent(84103, "Timeout magnet fixture");
+    const auto offline = makeTorrent(84104, "Offline magnet fixture");
+    const auto mismatch = makeTorrent(84105, "Mismatched magnet fixture");
+    auto fetched = makeTorrent(84106, "New magnet fixture");
+    fetched.hash = hex;
+    fetched.fileList = {{"fetched.txt", 1}};
+    QVERIFY(repo_->loadExclusions(tempDir_->filePath("magnet-exclusions.txt")));
+    QVERIFY(repo_->add(existing));
+    QVERIFY(repo_->add(timeout)); // an existing summary with no file metadata
+    QVERIFY(repo_->setExcluded({excluded.hash}, true));
+    const auto cleanup = qScopeGuard([&] {
+        repo_->setExcluded({excluded.hash}, false);
+        for (const auto& hash : {existing.hash, fetched.hash, timeout.hash})
+            repo_->remove(hash);
+    });
+
+    QObject callbacks;
+    QHash<QString, int> calls;
+    int inFlight = 0;
+    int peak = 0;
+    bool timeOut = true;
+    bool holdCallbacks = false;
+    QVector<std::function<void()>> delayed;
+    QStringList mergedTrackers;
+    MagnetImporter importer(repo_, indexing_, [&](const auto& magnet, const auto&, auto done) {
+        ++calls[magnet.hash];
+        if (magnet.hash == offline.hash)
+            return false;
+        if (magnet.hash == hex)
+            mergedTrackers = magnet.trackers;
+        peak = qMax(peak, ++inFlight);
+        auto complete = [&, hash = magnet.hash, done = std::move(done)] {
+            --inFlight;
+            if (hash == timeout.hash && timeOut) {
+                done(TorrentEngine::MetadataStatus::Timeout, {});
+                return;
+            }
+            auto torrent = fetched;
+            if (hash != mismatch.hash)
+                torrent.hash = hash;
+            done(TorrentEngine::MetadataStatus::Ready, torrent);
+        };
+        if (holdCallbacks)
+            delayed.append(std::move(complete));
+        else
+            QTimer::singleShot(120, &callbacks, std::move(complete));
+        return true;
+    });
+    QVector<TorrentImportItem> items;
+    connect(&importer, &MagnetImporter::itemsReady, this, [&](const auto& group) { items += group; });
+    QSignalSpy finished(&importer, &MagnetImporter::finished);
+    QVERIFY(importer.start({uri(hex) + "&tr=http%3A%2F%2F127.0.0.1%3A1234%2Fannounce", "  ",
+        uri(base32) + "&tr=udp%3A%2F%2F127.0.0.1%3A1235%2Fannounce", uri(existing.hash), uri(excluded.hash),
+        uri(timeout.hash), uri(offline.hash), uri(mismatch.hash), "bad link", "magnet:?xt=urn:btmh:1220abcd"}));
+    QVERIFY(!importer.start({uri(hex)}));
+    QTRY_COMPARE(finished.size(), 1);
+    QCOMPARE(finished.takeFirst().first().toBool(), false);
+    const auto count = [&](Status status) {
+        return std::count_if(items.begin(), items.end(), [=](const auto& item) { return item.status == status; });
+    };
+    QCOMPARE(count(Status::Added), 1);
+    QCOMPARE(count(Status::Duplicate), 1);
+    QCOMPARE(count(Status::Existing), 1);
+    QCOMPARE(count(Status::Excluded), 1);
+    QCOMPARE(count(Status::Timeout), 1);
+    QCOMPARE(count(Status::NetworkUnavailable), 1);
+    QCOMPARE(count(Status::MetadataFailed), 1);
+    QCOMPARE(count(Status::ParseFailed), 2);
+    QCOMPARE(calls.value(hex), 1);
+    QCOMPARE(mergedTrackers.size(), 2);
+    QVERIFY(!calls.contains(existing.hash) && !calls.contains(excluded.hash));
+    QVERIFY(repo_->get(hex, true) && !repo_->exists(mismatch.hash));
+
+    timeOut = false;
+    items.clear();
+    QVERIFY(importer.start({uri(timeout.hash), uri(base32)}));
+    QTRY_COMPARE(finished.size(), 1);
+    finished.clear();
+    QCOMPARE(count(Status::Added), 0);
+    QCOMPARE(count(Status::Existing), 2);
+    QCOMPARE(repo_->filesOf(timeout.hash).size(), 1);
+    QCOMPARE(calls.value(hex), 1);
+    QCOMPARE(calls.value(timeout.hash), 2);
+
+    items.clear();
+    calls.clear();
+    holdCallbacks = true;
+    QStringList pending;
+    for (int i = 0; i < 10; ++i)
+        pending.append(uri(makeTorrent(84120 + i, "Cancelled magnet fixture").hash));
+    const auto before = repo_->statistics().torrents;
+    QVERIFY(importer.start(pending));
+    QTRY_COMPARE(inFlight, 4);
+    importer.cancel();
+    for (const auto& complete : delayed)
+        complete();
+    QTRY_COMPARE(finished.size(), 1);
+    QCOMPARE(finished.takeFirst().first().toBool(), true);
+    QCOMPARE(calls.size(), 4);
+    QCOMPARE(peak, 4);
+    QVERIFY(items.isEmpty());
+    QCOMPARE(repo_->statistics().torrents, before);
+}
+
+void TestManticoreQueries::testBatchTorrentFileImport()
+{
+    using rats::service::TorrentFileImporter;
+    using Status = TorrentFileImporter::Status;
+    const QString root = tempDir_->filePath(QStringLiteral("\u79cd\u5b50\u5bfc\u5165"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/nested")));
+    const QDir folder(root);
+    const auto write = [](const QString& path, const QByteArray& data) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(data) == data.size();
+    };
+    const auto metainfo = [](const QByteArray& name) {
+        return "d4:infod6:lengthi1e4:name" + QByteArray::number(name.size()) + ':' + name
+            + "12:piece lengthi16384e6:pieces20:" + QByteArray(20, 'a') + "ee";
+    };
+    const auto acceptedPath = folder.filePath(QStringLiteral("\u6837\u672c.ToRrEnT"));
+    const auto excludedPath = folder.filePath(QStringLiteral("excluded.torrent"));
+    const auto brokenPath = folder.filePath(QStringLiteral("broken.torrent"));
+    const auto nestedPath = folder.filePath(QStringLiteral("nested/child.torrent"));
+    QVERIFY(write(acceptedPath, metainfo("manual-import-fixture.txt")));
+    QVERIFY(write(folder.filePath("duplicate.torrent"), metainfo("manual-import-fixture.txt")));
+    QVERIFY(write(excludedPath, metainfo("manual-import-excluded.txt")));
+    QVERIFY(write(folder.filePath("policy.torrent"), metainfo("manual-import-policy.txt")));
+    QVERIFY(write(brokenPath, "bad torrent"));
+    QVERIFY(write(folder.filePath("ignored.txt"), metainfo("manual-import-ignored.txt")));
+    QVERIFY(write(nestedPath, metainfo("manual-import-child.txt")));
+    QVERIFY(repo_->loadExclusions(tempDir_->filePath("import-exclusions.txt")));
+
+    rats::net::TorrentEngine engine(nullptr);
+    rats::service::FilterSettings settings;
+    settings.namingRegExp = QStringLiteral("manual-import-policy");
+    settings.namingRegExpNegative = true;
+    rats::service::FilterPolicy policy(settings);
+    rats::service::IndexingService indexing(repo_, &policy);
+    TorrentFileImporter importer(&engine, &indexing, repo_);
+    const auto accepted = TorrentFileImporter::readTorrent(engine, acceptedPath);
+    const auto excluded = TorrentFileImporter::readTorrent(engine, excludedPath);
+    const auto nested = TorrentFileImporter::readTorrent(engine, nestedPath);
+    QVERIFY(accepted && excluded && nested);
+    QVERIFY(repo_->setExcluded({excluded->hash}, true));
+    const auto cleanup = qScopeGuard([&] {
+        importer.stop();
+        repo_->setExcluded({excluded->hash}, false);
+        TorrentRepository::SearchQuery query;
+        query.text = QStringLiteral("manual");
+        query.limit = 100;
+        for (const auto& hit : repo_->searchTorrents(query)) {
+            if (hit.torrent.name.startsWith(QLatin1String("manual-import-")))
+                repo_->remove(hit.torrent.hash);
+        }
+    });
+    QVector<TorrentFileImporter::Item> results;
+    connect(&importer, &TorrentFileImporter::itemsReady, this, [&](const auto& items) { results += items; });
+    QSignalSpy finished(&importer, &TorrentFileImporter::finished);
+    QVERIFY(importer.start({root}, false));
+    QVERIFY(!importer.start({acceptedPath}, false));
+    QTRY_COMPARE(finished.size(), 1);
+    QCOMPARE(finished.takeFirst().first().toBool(), false);
+    QCOMPARE(results.size(), 5);
+    const auto count = [&](Status status) {
+        return std::count_if(results.begin(), results.end(), [=](const auto& item) { return item.status == status; });
+    };
+    QCOMPARE(count(Status::Added), 1);
+    QCOMPARE(count(Status::Existing), 1);
+    QCOMPARE(count(Status::Excluded), 1);
+    QCOMPARE(count(Status::Rejected), 1);
+    QCOMPARE(count(Status::ParseFailed), 1);
+    QVERIFY(!repo_->exists(nested->hash));
+    auto stored = repo_->get(accepted->hash, true);
+    QVERIFY(stored);
+    QCOMPARE(stored->fileList.first().path, accepted->fileList.first().path);
+
+    results.clear();
+    QVERIFY(importer.start({root}, true));
+    QTRY_COMPARE(finished.size(), 1);
+    finished.clear();
+    QVERIFY(repo_->get(nested->hash));
+    QCOMPARE(results.size(), 6);
+    QCOMPARE(count(Status::Added), 1);
+
+    QVERIFY(write(brokenPath, metainfo("manual-import-retried.txt")));
+    results.clear();
+    QVERIFY(importer.start({brokenPath}, false));
+    QTRY_COMPARE(finished.size(), 1);
+    finished.clear();
+    QCOMPARE(count(Status::Added), 1);
+
+    QStringList files;
+    QVERIFY(folder.mkpath("cancel"));
+    for (int i = 0; i < 70; ++i) {
+        const auto path = folder.filePath(QStringLiteral("cancel/%1.torrent").arg(i));
+        QVERIFY(write(path, metainfo("manual-import-cancel-" + QByteArray::number(i) + ".txt")));
+        files.append(path);
+    }
+    const auto cancelAfterBatch = connect(&importer, &TorrentFileImporter::itemsReady, &importer, [&] { importer.cancel(); });
+    results.clear();
+    QVERIFY(importer.start(files, false));
+    QTRY_COMPARE(finished.size(), 1);
+    disconnect(cancelAfterBatch);
+    QCOMPARE(finished.takeFirst().first().toBool(), true);
+    QCOMPARE(results.size(), 32);
+    QCOMPARE(count(Status::Added), 32);
+    QVERIFY(repo_->get(results.first().torrent.hash));
+    const auto last = TorrentFileImporter::readTorrent(engine, files.last());
+    QVERIFY(last && !repo_->exists(last->hash));
+}
+
+void TestManticoreQueries::testLibraryExclusion()
+{
+    const QString path = tempDir_->filePath(QStringLiteral("excluded-torrents.txt"));
+    QVERIFY(repo_->loadExclusions(path));
+    const auto date = QDateTime::fromSecsSinceEpoch(2100000000);
+    QStringList hashes;
+    const auto cleanup = qScopeGuard([&] {
+        repo_->setExcluded(hashes, false);
+        for (const auto& hash : hashes)
+            repo_->remove(hash);
+    });
+    for (int i = 0; i < 12; ++i) {
+        auto torrent = makeTorrent(83100 + i, QStringLiteral("libraryfixture sample"), ContentType::Audio);
+        torrent.added = date.addSecs(i / 4);
+        torrent.fileList = {{QStringLiteral("libraryfixture/pathfixture.txt"), 100}};
+        torrent.files = 1;
+        hashes.append(torrent.hash);
+        QVERIFY(repo_->add(torrent));
+    }
+    TorrentRepository::LibraryQuery browse{QStringLiteral("audio"), 1, 3};
+    auto first = repo_->browse(browse);
+    QVERIFY(first && first->pageCount > 1);
+    QCOMPARE(first->torrents.size(), 3);
+    QCOMPARE(first->torrents.constFirst().added, date.addSecs(2));
+    QVERIFY(first->torrents[0].id < first->torrents[1].id);
+    const auto hidden = first->torrents.constFirst().hash;
+    QVERIFY(repo_->setExcluded({hidden.toUpper()}, true));
+    QVERIFY(repo_->isExcluded(hidden));
+    QVERIFY(!repo_->get(hidden, true));
+    QVERIFY(repo_->filesOf(hidden).isEmpty());
+    QVERIFY(repo_->resolve(hidden).ours);
+    QVERIFY(!indexing_->insert(*repo_->resolve(hidden, true).stored).success);
+    QCOMPARE(indexing_->insertBatch({*repo_->resolve(hidden, true).stored}).rejected, 1);
+    QVERIFY(!repo_->add(*repo_->resolve(hidden, true).stored));
+    QCOMPARE(repo_->addMany({*repo_->resolve(hidden, true).stored}), 0);
+
+    QSet<QString> seen;
+    do {
+        auto page = repo_->browse(browse);
+        QVERIFY(page);
+        QCOMPARE(page->total, repo_->browse({QStringLiteral("audio"), 1, 3})->total);
+        for (const auto& torrent : page->torrents) {
+            QVERIFY(torrent.hash != hidden);
+            if (!hashes.contains(torrent.hash))
+                continue;
+            QVERIFY(!seen.contains(torrent.hash));
+            seen.insert(torrent.hash);
+        }
+        if (page->page == page->pageCount)
+            break;
+        QCOMPARE(page->torrents.size(), 3);
+        ++browse.page;
+    } while (true);
+    QCOMPARE(seen.size(), 11);
+
+    TorrentRepository::SearchQuery query;
+    query.text = QStringLiteral("libraryfixture");
+    query.limit = 20;
+    QCOMPARE(repo_->searchTorrents(query).size(), 11);
+    query.text = QStringLiteral("pathfixture");
+    QCOMPARE(repo_->searchFiles(query).size(), 11);
+    query.text = hidden;
+    QVERIFY(repo_->searchTorrents(query).isEmpty());
+    QCOMPARE(repo_->recent(1).constFirst().added, date.addSecs(2));
+    QVERIFY(repo_->recent(12).constFirst().hash != hidden);
+
+    rats::service::DatabaseExporter exporter(repo_);
+    const QString shared = tempDir_->filePath(QStringLiteral("visible-library.ratsdb"));
+    const auto exported = exporter.run(shared, {}, {}, {}, true);
+    QVERIFY2(exported.ok, qPrintable(exported.error));
+    rats::service::DumpReader reader;
+    QVERIFY(reader.open(shared));
+    QSet<QString> sharedFixtures;
+    QVector<Torrent> batch;
+    while (reader.readBatch(batch)) {
+        for (const auto& torrent : batch) {
+            QVERIFY(torrent.hash != hidden);
+            if (hashes.contains(torrent.hash))
+                sharedFixtures.insert(torrent.hash);
+        }
+    }
+    QVERIFY(reader.complete());
+    QCOMPARE(sharedFixtures, seen);
+
+    TorrentRepository reopened(db_);
+    QVERIFY(reopened.loadExclusions(path));
+    QVERIFY(reopened.isExcluded(hidden));
+    QVERIFY(!reopened.get(hidden));
+    QVERIFY(repo_->setExcluded({hidden}, false));
+    const auto restored = repo_->get(hidden, true);
+    QVERIFY(restored);
+    QCOMPARE(restored->fileList.size(), 1);
+
+    Torrent colliding = *restored;
+    colliding.hash.back() = colliding.hash.endsWith(u'a') ? u'b' : u'a';
+    QVERIFY(repo_->setExcluded({colliding.hash}, true));
+    QCOMPARE(repo_->searchTorrents(query).size(), 1);
+    QVERIFY(repo_->setExcluded({colliding.hash}, false));
+    QVERIFY(repo_->setExcluded({hidden}, true));
+    QVERIFY(repo_->remove(hidden));
+    hashes.append(colliding.hash);
+    QCOMPARE(repo_->addMany({colliding}), 1);
+    query.text = colliding.hash;
+    QCOMPARE(repo_->searchTorrents(query).size(), 1);
+
+    auto racing = makeTorrent(83120, QStringLiteral("Concurrent library fixture"));
+    hashes.append(racing.hash);
+    const auto indexDuringChange = [&](bool exclude) {
+        QSemaphore ready;
+        rats::service::IndexingService::BatchResult result;
+        TorrentRepository::WriteGuard write(repo_);
+        std::thread producer([&] {
+            ready.release();
+            result = indexing_->insertBatch({racing});
+            manticore_->closeCurrentThreadConnection();
+        });
+        ready.acquire();
+        const bool saved = repo_->setExcluded({racing.hash}, exclude);
+        write.unlock();
+        producer.join();
+        return saved && (exclude ? result.rejected == 1 : result.inserted == 1);
+    };
+    QVERIFY(indexDuringChange(true));
+    QVERIFY(!repo_->exists(racing.hash));
+    QVERIFY(indexDuringChange(false));
+    QVERIFY(repo_->get(racing.hash));
+}
+
+#ifdef Q_OS_WIN
+void TestManticoreQueries::testDetachedDaemonStopsBeforeMigration()
+{
+    QTemporaryDir profile;
+    QVERIFY(profile.isValid());
+    QLockFile lock(profile.filePath("rats-search.lock"));
+    QVERIFY(lock.tryLock(0));
+    Manticore detached(profile.path());
+    QVERIFY(detached.start());
+    QVERIFY(Manticore::hasLiveDaemon(profile.path()));
+    detached.closeCurrentThreadConnection();
+
+    Manticore::stopDetachedProfileDaemon(profile.path());
+
+    QVERIFY(!Manticore::hasLiveDaemon(profile.path()));
+    QVERIFY(Manticore::hasLiveDaemon(tempDir_->path()));
+}
+#endif
+
+void TestManticoreQueries::testLibrarySortAndJump()
+{
+    using Sort = TorrentRepository::LibrarySort;
+    const QDateTime date = QDateTime::fromSecsSinceEpoch(2100000000);
+    QVector<Torrent> fixtures;
+    constexpr int count = 2140;
+    for (int i = 0; i < count; ++i) {
+        auto torrent = makeTorrent(901000 + i, QStringLiteral("Library %1").arg((i * 9) % 37, 2, 10, QLatin1Char('0')),
+            ContentType::Games, (i * 7) % 23, (i * 17) % 29);
+        torrent.leechers = (i * 19) % 31;
+        torrent.added = date.addSecs((i * 11) % 53);
+        torrent.contentCategory = i == 5 ? ContentCategory::XXX : ContentCategory::Unknown;
+        torrent.id = rats::data::rowIdFromHash(torrent.hash);
+        fixtures.append(torrent);
+    }
+    QCOMPARE(repo_->addMany(fixtures), fixtures.size());
+    QVERIFY(repo_->loadExclusions(tempDir_->filePath(QStringLiteral("library-navigation-exclusions.txt"))));
+    QVERIFY(repo_->setExcluded({fixtures[10].hash}, true));
+    fixtures.removeAt(10);
+    fixtures.removeAt(5);
+
+    TorrentRepository::LibraryQuery query{QStringLiteral("games"), 1, 25};
+    query.adultMode = AdultContentMode::Hide;
+    const auto compareOrder = [&](Sort sort, auto value) {
+        query.sort = sort;
+        for (bool descending : {false, true}) {
+            query.descending = descending;
+            std::sort(fixtures.begin(), fixtures.end(), [&](const Torrent& left, const Torrent& right) {
+                if (value(left) == value(right))
+                    return left.id < right.id;
+                return descending ? value(left) > value(right) : value(left) < value(right);
+            });
+            const int lastPage = (fixtures.size() - 1) / query.pageSize + 1;
+            for (int requested : {1, 42, 44, lastPage, lastPage + 100}) {
+                query.page = requested;
+                const auto page = repo_->browse(query);
+                QVERIFY(page);
+                QCOMPARE(page->pageCount, lastPage);
+                QCOMPARE(page->total, fixtures.size());
+                QCOMPARE(page->page, qMin(requested, lastPage));
+                const int start = (page->page - 1) * query.pageSize;
+                const auto expected = fixtures.mid(start, query.pageSize);
+                QCOMPARE(page->torrents.size(), expected.size());
+                for (int row = 0; row < expected.size(); ++row)
+                    QCOMPARE(page->torrents[row].hash, expected[row].hash);
+            }
+        }
+    };
+    compareOrder(Sort::Name, [](const Torrent& t) { return t.name; });
+    compareOrder(Sort::Size, [](const Torrent& t) { return t.size; });
+    compareOrder(Sort::Seeders, [](const Torrent& t) { return t.seeders; });
+    compareOrder(Sort::Leechers, [](const Torrent& t) { return t.leechers; });
+    compareOrder(Sort::Added, [](const Torrent& t) { return t.added; });
+}
 
 void TestManticoreQueries::testConcurrentIndexAndPartialWrites()
 {
@@ -640,7 +1144,7 @@ void TestManticoreQueries::testFileSearchFiltersAndPages()
     };
     TorrentRepository::SearchQuery query;
     query.text = "phase3needle edition";
-    query.safeSearch = true;
+    query.adultMode = AdultContentMode::Hide;
     query.contentType = "video";
     query.sizeMin = 4096;
     query.filesMax = 2;
@@ -864,7 +1368,7 @@ void TestManticoreQueries::testFuzzySearchMode()
     SearchService search(repo_);
     SearchService::Request request;
     request.sort = "seeders";
-    request.safeSearch = true;
+    request.adultMode = AdultContentMode::Hide;
     request.query = "\"Linux StageFour\" ubntu";
     const QStringList ordered{ exact.hash, corrected.hash };
     const auto hashes = [](const auto& hits) {

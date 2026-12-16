@@ -22,6 +22,7 @@ struct PeerStats {
     // as "no" — either way there is nothing to ask them for.
     bool databaseSharing = false;
     int searchProtocol = 0;
+    bool adultSearchModes = false;
 
     QJsonObject toJson() const
     {
@@ -34,6 +35,7 @@ struct PeerStats {
             { "connectedAt", connectedAt },
             { "databaseSharing", databaseSharing },
             { "searchProtocol", searchProtocol },
+            { "adultSearchModes", adultSearchModes },
         };
     }
 
@@ -51,6 +53,7 @@ struct PeerStats {
         s.connectedAt = obj["connectedAt"].toVariant().toLongLong();
         s.databaseSharing = obj["databaseSharing"].toBool(false);
         s.searchProtocol = obj["searchProtocol"].toInt();
+        s.adultSearchModes = obj["adultSearchModes"].toBool();
         return s;
     }
 };

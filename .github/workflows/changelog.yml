@@ -6,6 +6,7 @@ on:
       - 'v*'
       - '!v1.2.0'
       - '!v1.2.1'
+      - '!v*-adv'
 
 permissions:
   contents: write

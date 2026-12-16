@@ -25,6 +25,10 @@ IndexingService::Result IndexingService::insert(domain::Torrent torrent)
     data::TorrentRepository::WriteGuard write(repository_);
     torrent.hash = torrent.hash.toLower();
     Result result;
+    if (repository_->isExcluded(torrent.hash)) {
+        result.error = tr("Torrent is excluded");
+        return result;
+    }
     if (!repository_->reconcileStatistics()) {
         result.error = QStringLiteral("Database statistics reconciliation failed");
         return result;
@@ -164,6 +168,8 @@ IndexingService::BatchResult IndexingService::insertBatch(QVector<domain::Torren
         t.hash = t.hash.toLower();
         if (!t.isValid() || t.name.isEmpty()) {
             result.record({t.hash, Outcome::Invalid, "validation", "Invalid hash or empty name", {}});
+        } else if (repository_->isExcluded(t.hash)) {
+            result.record({t.hash, Outcome::Rejected, "exclusion", tr("Torrent is excluded"), {}});
         } else if (seen.contains(t.hash)) {
             result.record({t.hash, Outcome::Duplicate, "validation", "Duplicate inside batch", {}});
             metrics.increment(QStringLiteral("index.batch_duplicates"));
@@ -231,6 +237,7 @@ IndexingService::BatchResult IndexingService::insertBatch(QVector<domain::Torren
                 case Status::Invalid: status = Outcome::Invalid; break;
                 case Status::Duplicate: status = Outcome::Duplicate; break;
                 case Status::Failed: break;
+                case Status::Excluded: status = Outcome::Rejected; break;
                 }
                 result.record({item.hash, status, item.stage, item.error, item.torrent, item.retryable});
             }

@@ -82,6 +82,7 @@ protected:
      *        Returned menu is parented and deleted after exec.
      */
     virtual QMenu* buildContextMenu(const rats::domain::Torrent& torrent);
+    virtual bool torrentVisible(const rats::domain::Torrent& torrent) const;
 
     /**
      * @brief Push search hits into the model.

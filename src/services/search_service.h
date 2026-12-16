@@ -28,7 +28,7 @@ public:
         int limit = 10;
         QString sort;
         bool descending = true;
-        bool safeSearch = false;
+        domain::AdultContentMode adultMode = domain::AdultContentMode::All;
         bool fuzzy = false;
         QString contentType;
         qint64 sizeMin = 0;
@@ -41,15 +41,24 @@ public:
     ~SearchService() override;
 
     enum class Mode { Torrents, Files, Both };
-    enum class Lane { Desktop, Api, Peer };
+    enum class Lane { Desktop, Details, Api, Peer };
     struct Results {
         QVector<domain::SearchHit> torrents;
         QVector<domain::SearchHit> files;
+        bool hashMayFetch = false;
+    };
+    struct LookupResult {
+        std::optional<domain::Torrent> torrent;
+        bool mayFetch = false;
     };
     bool searchAsync(QObject* receiver, Request request, Mode mode, Lane lane,
         std::function<void(Results)> completed);
-    bool getAsync(QObject* receiver, QString hash, bool includeFiles, Lane lane,
-        std::function<void(std::optional<domain::Torrent>)> completed);
+    bool getAsync(QObject* receiver, QString hash, bool includeFiles, Lane lane, domain::AdultContentMode adultMode,
+        std::function<void(LookupResult)> completed);
+    void cancelDetails();
+    bool refreshMetadataAsync(QObject* receiver, domain::Torrent metadata, std::function<void(bool)> completed);
+    bool browseAsync(QObject* receiver, data::TorrentRepository::LibraryQuery query,
+        std::function<void(std::optional<data::TorrentRepository::LibraryPage>)> completed);
     // Runs an index read or export using the API worker pool. The work returns
     // an error message, or an empty string on success.
     using ExportWork = std::function<QString(data::TorrentRepository&, const std::function<bool()>& cancelled)>;
@@ -71,6 +80,7 @@ public:
     // retains its historical minimum length for non-CJK/Thai queries.
     static QString queryError(const QString& query, bool requireLongQuery = false);
     static bool canSendLegacyQuery(const QString& query);
+    static bool matchesFilters(const Request& request, const domain::Torrent& torrent);
 
     // Extracts a normalized (lower-case) 40-hex info-hash from a search query,
     // accepting both a bare hash and a full "magnet:?xt=urn:btih:..." link.
@@ -84,12 +94,14 @@ private:
 
     data::TorrentRepository* repository_;
     QThreadPool desktopPool_;
+    QThreadPool detailsPool_;
     QThreadPool apiPool_;
     QThreadPool peerPool_;
     qsizetype pendingApi_ = 0;
     qsizetype pendingPeer_ = 0;
     quint64 generation_ = 0;
     data::TorrentRepository::SearchCancellation desktopCancellation_;
+    data::TorrentRepository::SearchCancellation detailsCancellation_;
     data::TorrentRepository::SearchCancellation sharedCancellation_;
 };
 

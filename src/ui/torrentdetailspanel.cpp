@@ -6,6 +6,7 @@
 #include "data/torrent_repository.h"
 #include "domain/content.h"
 #include "services/download_service.h"
+#include "services/search_service.h"
 #include "services/tracker_service.h"
 #include "services/voting_service.h"
 
@@ -425,8 +426,10 @@ void TorrentDetailsPanel::setApplication(rats::app::Application* app)
     }
 }
 
-void TorrentDetailsPanel::setTorrent(const rats::domain::Torrent& torrent)
+void TorrentDetailsPanel::setTorrent(const rats::domain::Torrent& torrent, rats::domain::AdultContentMode adultMode)
 {
+    ++summaryRequestId_;
+    adultMode_ = adultMode;
     currentTorrent_ = torrent;
     currentHash_ = torrent.hash;
 
@@ -507,6 +510,7 @@ void TorrentDetailsPanel::setTorrent(const rats::domain::Torrent& torrent)
 
 void TorrentDetailsPanel::clear()
 {
+    ++summaryRequestId_;
     currentHash_.clear();
     currentTorrent_ = rats::domain::Torrent();
     hasVoted_ = false;
@@ -838,25 +842,28 @@ void TorrentDetailsPanel::onTrackerInfoChecked(const QString& hash)
 
 void TorrentDetailsPanel::onTorrentUpdated(const QString& hash)
 {
-    if (hash != currentHash_ || !app_ || !app_->torrents()) {
+    if (hash != currentHash_ || !app_ || !app_->search())
         return;
-    }
-
-    auto updated = app_->torrents()->get(hash, false);
-    if (!updated) {
-        return;
-    }
-
-    // Refresh swarm counts.
-    updateTrackerStats(updated->seeders, updated->leechers, updated->completed);
-
-    // Refresh scraped tracker info (poster/description/links). A counts-only
-    // update leaves the loading indicator alone: the website scrape may still be
-    // running, and onTrackerInfoChecked() is what ends the wait.
-    currentTorrent_.info = updated->info;
-    if (hasTrackerInfo(updated->info)) {
-        updateTrackerInfoDisplay(updated->info);
-    }
+    using rats::service::SearchService;
+    const auto requestId = summaryRequestId_ + 1;
+    if (app_->search()->getAsync(this, hash, false, SearchService::Lane::Api, rats::domain::AdultContentMode::All,
+            [this, requestId](SearchService::LookupResult result) {
+                if (requestId != summaryRequestId_ || !result.torrent)
+                    return;
+                const auto& updated = *result.torrent;
+                if (!rats::domain::allowsAdultContentMode(adultMode_, updated.contentCategory)) {
+                    emit closeRequested();
+                    return;
+                }
+                updateTrackerStats(updated.seeders, updated.leechers, updated.completed);
+                // Counts-only updates can arrive while a website scrape is pending.
+                if (updated.info != currentTorrent_.info) {
+                    currentTorrent_.info = updated.info;
+                    if (hasTrackerInfo(updated.info))
+                        updateTrackerInfoDisplay(updated.info);
+                }
+            }))
+        summaryRequestId_ = requestId;
 }
 
 void TorrentDetailsPanel::updateTrackerInfoDisplay(const QJsonObject& info)

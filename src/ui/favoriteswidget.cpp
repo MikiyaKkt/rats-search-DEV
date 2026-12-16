@@ -148,7 +148,7 @@ void FavoritesWidget::refresh()
     const bool all = folderBox_->currentIndex() == 0;
     const QString visibleFolder = folderBox_->currentData().toString();
     for (const auto& entry : app_->favorites()->favorites()) {
-        if (all || entry.folder == visibleFolder)
+        if ((all || entry.folder == visibleFolder) && !app_->torrents()->isExcluded(entry.torrent.hash))
             torrents.append(entry.torrent);
     }
     setTorrents(torrents);
@@ -274,6 +274,7 @@ void FavoritesWidget::exportFavorites(ExportScope scope)
     const auto hashes = selectedHashes();
     const auto folder = folderBox_->currentData().toString();
     auto entries = app_->favorites()->favorites();
+    entries.removeIf([this](const auto& entry) { return app_->torrents()->isExcluded(entry.torrent.hash); });
     entries.removeIf([&](const FavoritesStore::Entry& entry) {
         return (scope == ExportScope::Selected && !hashes.contains(entry.torrent.hash))
             || (scope == ExportScope::Folder && entry.folder != folder);

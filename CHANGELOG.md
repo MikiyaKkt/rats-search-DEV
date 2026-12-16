@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.0] (2026-12-16)
+
+- Import individual `.torrent` files, multiple files, or a folder. Folder import can include subfolders. The import dialog reports each item's outcome.
+- Import a magnet link or paste a batch with one link per line. The app retrieves torrent metadata and adds it to the library.
+- Browse the Torrent Library by content type, open details and file lists, and page through the local index.
+- Load torrent file trees in the background and show rows on demand to keep the library responsive when opening large torrents.
+- Set the library page size in Settings or use its 25, 50 and 100 presets. Right-click a library row to re-fetch its metadata.
+- Jump directly to a library page. Sort the filtered library by name, size, seeders, leechers or date in either direction.
+- Migrate the data directory from the running app. On Windows, migration distinguishes stale PID files from a running search daemon and waits for the source daemon to exit before copying.
+- Exclude low-quality torrents from search and the library by info hash. Restore exclusions from General settings.
+- Desktop search and the library start with adult content hidden, including after an upgrade from v1.2.1. Click the search icon five times within three seconds to reveal all three content modes.
+- REST search and torrent details accept `adultMode=hide|all|only`. Requests without `adultMode` still use `safeSearch`.
+
 ## [1.2.1] (2026-11-30)
 
 - Integrated the librats update from upstream Rats Search v2.3.7 while retaining Adv download policies, file selection and Windows UTF-8 path support.

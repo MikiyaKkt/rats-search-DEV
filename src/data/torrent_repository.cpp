@@ -5,6 +5,10 @@
 #include "data/row_id.h"
 #include "common/infohash.h"
 
+#include <QFile>
+#include <QSaveFile>
+#include <QCryptographicHash>
+
 #include <QDateTime>
 #include <QCoreApplication>
 #include <QDeadlineTimer>
@@ -29,6 +33,15 @@ namespace {
 const QString kTorrents = QStringLiteral("torrents");
 const QString kFiles = QStringLiteral("files");
 constexpr int kInfoNameMaxLength = 800;
+
+QString adultContentFilter(domain::AdultContentMode mode)
+{
+    if (mode == domain::AdultContentMode::All)
+        return {};
+    return QStringLiteral("contentCategory %1 %2")
+        .arg(mode == domain::AdultContentMode::Only ? QLatin1String("=") : QLatin1String("!="))
+        .arg(domain::toId(ContentCategory::XXX));
+}
 
 // Use the same full-text expression for each original path. Highlighting the
 // aggregate files document lets a phrase or AND clause span multiple paths.
@@ -191,6 +204,148 @@ void applyRangeFilters(SelectQuery& builder, const TorrentRepository::SearchQuer
 TorrentRepository::TorrentRepository(Database* db, QObject* parent) : QObject(parent), db_(db) { }
 
 void TorrentRepository::closeCurrentThreadConnection() { db_->closeCurrentThreadConnection(); }
+
+namespace {
+QString makeExclusionFilter(const QSet<qint64>& ids)
+{
+    if (ids.isEmpty())
+        return {};
+    QStringList values;
+    values.reserve(ids.size());
+    for (const auto id : ids)
+        values.append(QString::number(id));
+    return QStringLiteral("id NOT IN (%1)").arg(values.join(u','));
+}
+}
+
+std::optional<QSet<qint64>> TorrentRepository::resolveExcludedIds(const QSet<QString>& hashes)
+{
+    // Resolve only stored matches. Different full hashes can share a docid,
+    // and many exclusions may only have been seen in remote results.
+    const QStringList list(hashes.begin(), hashes.end());
+    QSet<qint64> ids;
+    for (qsizetype offset = 0; offset < list.size(); offset += 500) {
+        bool ok = false;
+        const auto stored = getMany(list.mid(offset, 500), nullptr, &ok);
+        if (!ok)
+            return std::nullopt;
+        for (const auto& torrent : stored)
+            ids.insert(torrent.id);
+    }
+    return ids;
+}
+
+bool TorrentRepository::loadExclusions(const QString& path)
+{
+    WriteGuard write(this);
+    QFile file(path);
+    QSet<QString> hashes;
+    if (file.exists()) {
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+            return false;
+        while (!file.atEnd()) {
+            const auto hash = infohash::normalize(QString::fromLatin1(file.readLine()));
+            if (!infohash::isValid(hash))
+                return false;
+            hashes.insert(hash);
+        }
+        if (file.error() != QFileDevice::NoError)
+            return false;
+    }
+    auto ids = resolveExcludedIds(hashes);
+    if (!ids)
+        return false;
+    QWriteLocker lock(&exclusionsLock_);
+    exclusionsPath_ = path;
+    exclusions_ = std::move(hashes);
+    excludedIds_ = std::move(*ids);
+    exclusionFilter_ = makeExclusionFilter(excludedIds_);
+    ++exclusionRevision_;
+    return true;
+}
+
+bool TorrentRepository::isExcluded(const QString& hash) const
+{
+    QReadLocker lock(&exclusionsLock_);
+    return exclusions_.contains(infohash::normalize(hash));
+}
+
+QStringList TorrentRepository::excludedHashes() const
+{
+    QReadLocker lock(&exclusionsLock_);
+    QStringList hashes(exclusions_.begin(), exclusions_.end());
+    hashes.sort();
+    return hashes;
+}
+
+QString TorrentRepository::exclusionFingerprint() const
+{
+    const auto hashes = excludedHashes();
+    if (hashes.isEmpty())
+        return {};
+    return QString::fromLatin1(QCryptographicHash::hash(hashes.join(u'\n').toLatin1(), QCryptographicHash::Sha256).toHex());
+}
+
+bool TorrentRepository::setExcluded(const QStringList& hashes, bool excluded)
+{
+    WriteGuard write(this);
+    QSet<QString> updated;
+    {
+        QReadLocker lock(&exclusionsLock_);
+        updated = exclusions_;
+    }
+    for (const auto& input : hashes) {
+        const auto hash = infohash::normalize(input);
+        if (!infohash::isValid(hash))
+            return false;
+        if (excluded)
+            updated.insert(hash);
+        else
+            updated.remove(hash);
+    }
+    if (updated == exclusions_)
+        return true;
+    auto ids = resolveExcludedIds(updated);
+    if (!ids)
+        return false;
+
+    QSaveFile file(exclusionsPath_);
+    if (!file.open(QIODevice::WriteOnly))
+        return false;
+    for (const auto& hash : updated) {
+        const auto line = hash.toLatin1() + '\n';
+        if (file.write(line) != line.size())
+            return false;
+    }
+    if (!file.commit())
+        return false;
+    {
+        QWriteLocker lock(&exclusionsLock_);
+        exclusions_ = std::move(updated);
+        excludedIds_ = std::move(*ids);
+        exclusionFilter_ = makeExclusionFilter(excludedIds_);
+        ++exclusionRevision_;
+    }
+    write.unlock();
+    emit exclusionsChanged();
+    return true;
+}
+
+QString TorrentRepository::exclusionFilter() const
+{
+    QReadLocker lock(&exclusionsLock_);
+    return exclusionFilter_;
+}
+
+void TorrentRepository::forgetExcludedIds(const QVector<qint64>& ids)
+{
+    QWriteLocker lock(&exclusionsLock_);
+    bool changed = false;
+    for (const auto id : ids)
+        changed |= excludedIds_.remove(id);
+    if (changed)
+        exclusionFilter_ = makeExclusionFilter(excludedIds_);
+}
 
 TorrentRepository::WriteGuard::WriteGuard(TorrentRepository* repository)
     : repository_(repository), lock_(repository->writeMutex_, std::defer_lock)
@@ -383,7 +538,7 @@ bool TorrentRepository::add(const Torrent& t)
 bool TorrentRepository::add(const Torrent& t, const RowSlot& suppliedSlot)
 {
     WriteGuard write(this);
-    if (!t.isValid())
+    if (!t.isValid() || isExcluded(t.hash))
         return false;
 
     // A slot resolved for a different hash would send the write to a stranger's
@@ -404,6 +559,8 @@ bool TorrentRepository::add(const Torrent& t, const RowSlot& suppliedSlot)
         qInfo() << "[TorrentRepository] already present:" << t.hash;
         return true;
     }
+    // An earlier delete may have committed despite losing its SQL reply.
+    forgetExcludedIds({slot.id});
 
     QVariantMap values = torrentRow(t);
     if (t.info.isEmpty())
@@ -499,6 +656,7 @@ bool TorrentRepository::remove(const QString& hash)
 
     if (!db_->remove(kFiles, {{"id", id}}) || !db_->remove(kTorrents, {{"id", id}}))
         return false;
+    forgetExcludedIds({id});
 
     if (!rows.isEmpty()) {
         bumpStatistics(-1, -removedFiles, -removedSize);
@@ -517,7 +675,7 @@ bool TorrentRepository::exists(const QString& hash)
 std::optional<Torrent> TorrentRepository::get(const QString& hash, bool includeFiles)
 {
     const qint64 id = rowIdFromHash(hash);
-    if (id == 0)
+    if (id == 0 || isExcluded(hash))
         return std::nullopt;
 
     const auto rows = db_->query(QStringLiteral("SELECT * FROM torrents WHERE id = ?"), { id });
@@ -529,7 +687,7 @@ std::optional<Torrent> TorrentRepository::get(const QString& hash, bool includeF
         return std::nullopt; // id collision: this row is a different torrent
     if (includeFiles)
         t.fileList = filesOf(hash);
-    return t;
+    return isExcluded(hash) ? std::nullopt : std::optional<Torrent>(std::move(t));
 }
 
 // ---------------------------------------------------------------------------
@@ -564,10 +722,10 @@ QString TorrentRepository::contentTypeFilter(const QString& type)
     return QStringLiteral("contentType = %1").arg(domain::toId(domain::contentTypeFromString(type)));
 }
 
-QVector<Torrent> TorrentRepository::selectTorrents(const QString& sql, const QVariantList& params)
+QVector<Torrent> TorrentRepository::selectTorrents(const QString& sql, const QVariantList& params, bool* ok)
 {
     QVector<Torrent> out;
-    for (const auto& row : db_->query(sql, params))
+    for (const auto& row : db_->query(sql, params, ok))
         out.append(rowToTorrent(row));
     return out;
 }
@@ -579,10 +737,10 @@ QVector<SearchHit> TorrentRepository::searchTorrents(const SearchQuery& q)
     return searchTorrentsStrict(q);
 }
 
-void TorrentRepository::applySearchFilters(SelectQuery& builder, const SearchQuery& q)
+void TorrentRepository::applySearchFilters(SelectQuery& builder, const SearchQuery& q) const
 {
-    if (q.safeSearch)
-        builder.whereRaw(QStringLiteral("contentCategory != %1").arg(domain::toId(ContentCategory::XXX)));
+    builder.whereRaw(exclusionFilter());
+    builder.whereRaw(adultContentFilter(q.adultMode));
     builder.whereRaw(contentTypeFilter(q.contentType));
     applyRangeFilters(builder, q);
 }
@@ -679,6 +837,7 @@ QVector<SearchHit> TorrentRepository::searchFiles(const SearchQuery& q)
         const auto candidates = db_->query(SelectQuery(kFiles)
                 .columns(QStringLiteral("id, hash, path"))
                 .matchAgainst(fullText, false)
+                .whereRaw(exclusionFilter())
                 .whereRaw(QStringLiteral("id > %1").arg(cursor))
                 .orderBy(QStringLiteral("id"), false)
                 .limit(0, batchSize)
@@ -832,7 +991,8 @@ QVector<SearchHit> TorrentRepository::searchWithFuzzy(const SearchQuery& q, bool
         SelectQuery candidates(table);
         candidates.matchAgainst(variant, !files).limit(0, rowsPerTerm + 1);
         if (files) {
-            candidates.columns(QStringLiteral("id, hash, path")).orderBy(QStringLiteral("id"), false);
+            candidates.columns(QStringLiteral("id, hash, path")).whereRaw(exclusionFilter())
+                .orderBy(QStringLiteral("id"), false);
         } else {
             applySearchFilters(candidates, q);
             candidates.orderBy(sortColumn.isEmpty() ? QStringLiteral("id") : sortColumn,
@@ -942,12 +1102,14 @@ QVector<SearchHit> TorrentRepository::searchWithFuzzy(const SearchQuery& q, bool
 
 QVector<Torrent> TorrentRepository::recent(int limit)
 {
-    return selectTorrents(QStringLiteral("SELECT * FROM torrents ORDER BY added DESC LIMIT 0,%1").arg(limit));
+    return selectTorrents(SelectQuery(kTorrents).whereRaw(exclusionFilter())
+        .orderBy(QStringLiteral("added"), true).limit(0, limit).build());
 }
 
 QVector<Torrent> TorrentRepository::top(const QString& type, const QString& time, int offset, int limit)
 {
     SelectQuery builder(kTorrents);
+    builder.whereRaw(exclusionFilter());
     builder.whereRaw(QStringLiteral("seeders > 0"));
     builder.whereRaw(QStringLiteral("contentCategory != %1").arg(domain::toId(ContentCategory::XXX)));
     builder.whereRaw(contentTypeFilter(type));
@@ -973,9 +1135,11 @@ QVector<Torrent> TorrentRepository::top(const QString& type, const QString& time
 QVector<Torrent> TorrentRepository::random(int limit, bool includeFiles)
 {
     // RAND() is not an identifier, so this one query is built directly.
-    const QString sql = QStringLiteral("SELECT * FROM torrents WHERE seeders > 0 AND contentCategory != %1 "
-                                       "ORDER BY RAND() LIMIT %2")
+    const QString filter = exclusionFilter();
+    const QString sql = QStringLiteral("SELECT * FROM torrents WHERE seeders > 0 AND contentCategory != %1%2 "
+                                       "ORDER BY RAND() LIMIT %3")
                             .arg(domain::toId(ContentCategory::XXX))
+                            .arg(filter.isEmpty() ? QString() : QStringLiteral(" AND ") + filter)
                             .arg(limit);
     QVector<Torrent> results = selectTorrents(sql);
 
@@ -1050,7 +1214,11 @@ QVector<TorrentRepository::PersistItem> TorrentRepository::addManyConfirmed(cons
         t.hash = t.hash.toLower();
         const auto id = rowIdFromHash(t.hash);
         PersistItem item; item.hash = t.hash; item.torrent = t; item.stage = "lookup";
-        if (!ok || statisticsDirty_) item.error = "Database lookup/statistics reconciliation failed";
+        if (isExcluded(t.hash)) {
+            item.status = PersistStatus::Excluded;
+            item.stage = QStringLiteral("exclusion");
+            item.error = tr("Torrent is excluded");
+        } else if (!ok || statisticsDirty_) item.error = "Database lookup/statistics reconciliation failed";
         else if (!t.isValid() || id == 0) { item.status = PersistStatus::Invalid; item.error = "Invalid hash"; }
         else if (collided.contains(t.hash)) { item.status = PersistStatus::Collision; item.error = "Row id collision"; }
         else if (stored.contains(t.hash)) {
@@ -1075,6 +1243,7 @@ QVector<TorrentRepository::PersistItem> TorrentRepository::addManyConfirmed(cons
         }
         return result;
     }
+    forgetExcludedIds(index.keys());
     const auto files = db_->replaceManyConfirmed(kFiles, fileRows);
     QSet<qint64> confirmedFiles = files.confirmed;
     if (!files.uncertain.isEmpty()) {
@@ -1139,7 +1308,9 @@ QHash<QString, domain::HashState> TorrentRepository::checkMany(const QStringList
     const auto files = filesOf(details, &filesOk);
     for (const auto& hash : hashes) {
         auto state = domain::HashState::Failed;
-        if (ok) {
+        if (isExcluded(hash)) {
+            state = domain::HashState::Known;
+        } else if (ok) {
             if (collided.contains(hash)) state = domain::HashState::Collision;
             else if (!stored.contains(hash)) state = domain::HashState::Missing;
             else if (filesOk) state = stored.value(hash).files > 0 && files.value(hash).size() >= stored.value(hash).files
@@ -1150,13 +1321,60 @@ QHash<QString, domain::HashState> TorrentRepository::checkMany(const QStringList
     return result;
 }
 
-QVector<Torrent> TorrentRepository::pageAfterId(qint64 afterId, int limit)
+std::optional<TorrentRepository::LibraryPage> TorrentRepository::browse(const LibraryQuery& query)
+{
+    const int pageSize = qBound(1, query.pageSize, 500);
+    QStringList filters{exclusionFilter(), contentTypeFilter(query.type), adultContentFilter(query.adultMode)};
+    filters.removeAll(QString());
+    const auto visibility = filters.join(QStringLiteral(" AND "));
+
+    const auto countSql = SelectQuery(kTorrents).columns(QStringLiteral("COUNT(*) AS cnt")).whereRaw(visibility).build();
+    const auto totals = db_->query(countSql);
+    if (totals.isEmpty())
+        return std::nullopt;
+    LibraryPage page;
+    page.total = totals.first().value(QStringLiteral("cnt")).toLongLong();
+    if (page.total == 0)
+        return page;
+
+    page.pageCount = static_cast<int>(qMin<qint64>((page.total - 1) / pageSize + 1, std::numeric_limits<int>::max()));
+    page.page = qBound(1, query.page, page.pageCount);
+    const qint64 fromStart = static_cast<qint64>(page.page - 1) * pageSize;
+    const int count = static_cast<int>(qMin<qint64>(pageSize, page.total - fromStart));
+    const qint64 fromEnd = page.total - fromStart - count;
+    // Read from the nearer end to keep Manticore's sort window smaller on deep jumps.
+    const bool reverse = fromEnd < fromStart;
+    const qint64 offset = reverse ? fromEnd : fromStart;
+
+    QString sortColumn;
+    switch (query.sort) {
+    case LibrarySort::Name: sortColumn = QStringLiteral("name"); break;
+    case LibrarySort::Size: sortColumn = QStringLiteral("size"); break;
+    case LibrarySort::Seeders: sortColumn = QStringLiteral("seeders"); break;
+    case LibrarySort::Leechers: sortColumn = QStringLiteral("leechers"); break;
+    case LibrarySort::Added: sortColumn = QStringLiteral("added"); break;
+    }
+    const auto sql = SelectQuery(kTorrents).whereRaw(visibility)
+        .orderBy(sortColumn, query.descending != reverse).withStableOrder(!reverse)
+        .limit(offset, count).maxMatches(offset + count).build();
+    bool ok = false;
+    page.torrents = selectTorrents(sql, {}, &ok);
+    if (!ok)
+        return std::nullopt;
+    if (reverse)
+        std::reverse(page.torrents.begin(), page.torrents.end());
+    return page;
+}
+
+QVector<Torrent> TorrentRepository::pageAfterId(qint64 afterId, int limit, bool visibleOnly, bool* ok)
 {
     SelectQuery builder(kTorrents);
+    if (visibleOnly)
+        builder.whereRaw(exclusionFilter());
     if (afterId > 0)
         builder.whereRaw(QStringLiteral("id > %1").arg(afterId));
     builder.orderBy(QStringLiteral("id"), false).limit(0, limit);
-    return selectTorrents(builder.build());
+    return selectTorrents(builder.build(), {}, ok);
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,7 +1384,7 @@ QVector<Torrent> TorrentRepository::pageAfterId(qint64 afterId, int limit)
 QVector<File> TorrentRepository::filesOf(const QString& hash)
 {
     const qint64 id = rowIdFromHash(hash);
-    if (id == 0)
+    if (id == 0 || isExcluded(hash))
         return {};
 
     const auto rows = db_->query(QStringLiteral("SELECT * FROM files WHERE id = ?"), { id });
@@ -1256,6 +1474,44 @@ bool TorrentRepository::updateFiles(const QString& hash, const QVector<File>& fi
 
     bumpStatistics(0, files.size() - oldCount, 0);
     notify([this, hash] { emit torrentUpdated(hash); });
+    return true;
+}
+
+bool TorrentRepository::refreshMetadata(const Torrent& metadata)
+{
+    WriteGuard write(this);
+    if (!metadata.isValid() || metadata.name.isEmpty() || metadata.fileList.isEmpty() || isExcluded(metadata.hash))
+        return false;
+    auto stored = get(metadata.hash);
+    if (!stored)
+        return false;
+
+    const auto previousSize = stored->size;
+    const auto previousFiles = stored->files;
+    bool filesRead = false;
+    const auto oldFileLists = filesOf(QStringList{metadata.hash}, &filesRead);
+    if (!filesRead)
+        return false;
+    stored->name = metadata.name;
+    stored->size = metadata.size;
+    stored->files = metadata.fileList.size();
+    stored->pieceLength = metadata.pieceLength;
+    stored->contentType = metadata.contentType;
+    if (metadata.contentCategory != domain::ContentCategory::Unknown)
+        stored->contentCategory = metadata.contentCategory;
+    if (!saveFiles(metadata.hash, metadata.fileList))
+        return false;
+    if (!update(*stored)) {
+        const auto previousFileList = oldFileLists.value(metadata.hash.toLower());
+        const bool restored = previousFileList.isEmpty()
+            ? db_->remove(kFiles, {{"id", stored->id}})
+            : saveFiles(metadata.hash, previousFileList);
+        if (!restored)
+            qWarning() << "[TorrentRepository] failed to restore files after metadata refresh for" << metadata.hash;
+        return false;
+    }
+
+    bumpStatistics(0, stored->files - previousFiles, stored->size - previousSize);
     return true;
 }
 
